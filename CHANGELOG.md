@@ -6,6 +6,24 @@ All notable changes to LenScout are documented here (EN/FR).
 Le format suit [Keep a Changelog](https://keepachangelog.com/), avec une section
 `### English` et `### Français` par version. SemVer.
 
+## [0.2.9] - 2026-12-13
+
+### English
+
+- **Fixed: the NVR view no longer overloads the recorder.** On an old recorder the mosaic could saturate its web server after a few seconds. LenScout now asks for one image at a time on a single kept-alive connection (about 7 times fewer requests, no new connection per image), and the enlarged camera refreshes once a second.
+- **New: automatic pause.** If the recorder stops answering, LenScout stops all requests for 30 seconds, then makes a single attempt, and waits longer if it fails again. Thumbnails keep their last image meanwhile.
+- **Fixed: cameras recorded on their sub stream now show an image** (the main stream is tried first, then the sub stream).
+- **Fixed: a channel is shown offline only when the recorder says so**; a channel whose image cannot be fetched is marked "Image unavailable".
+- Security updates of dependencies.
+
+### Français
+
+- **Corrigé : la vue NVR ne surcharge plus l'enregistreur.** Sur un vieil enregistreur, la mosaïque pouvait saturer son serveur web au bout de quelques secondes. LenScout demande maintenant une image à la fois sur une seule connexion gardée ouverte (environ 7 fois moins de requêtes, plus de nouvelle connexion par image), et la caméra agrandie se rafraîchit une fois par seconde.
+- **Nouveau : pause automatique.** Si l'enregistreur ne répond plus, LenScout arrête toutes les requêtes pendant 30 secondes, puis fait un seul essai, et attend plus longtemps en cas de nouvel échec. Les vignettes gardent leur dernière image entre-temps.
+- **Corrigé : les caméras enregistrées sur leur flux secondaire affichent une image** (le flux principal est essayé d'abord, puis le secondaire).
+- **Corrigé : un canal n'est montré hors ligne que si l'enregistreur le dit** ; un canal dont l'image ne peut pas être obtenue est marqué « Image impossible ».
+- Mises à jour de sécurité des dépendances.
+
 ## [0.2.8] - 2026-12-13
 
 ### English
