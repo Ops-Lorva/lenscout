@@ -340,9 +340,9 @@
     display: flex; align-items: center; gap: 6px; height: var(--cap, 26px); padding: 0 8px;
     color: var(--text-ink2); font-size: 12px; text-align: left;
   }
-  .cap .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cap .name { flex: 1 1 auto; min-width: 9ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* Image impossible : canal en ligne, mention orangée ; hors ligne (dit par l'enregistreur) : grisé, pastille creuse. */
-  .note { margin-left: auto; white-space: nowrap; color: var(--warn); }
+  .note { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--warn); }
   .note.off { color: var(--text-2); }
   /* Image prise sur la caméra : marque discrète, sans couleur d'alerte. */
   .mark { margin-left: auto; white-space: nowrap; color: var(--text-2); font-size: 11px; }

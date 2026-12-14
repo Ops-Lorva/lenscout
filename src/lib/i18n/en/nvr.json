@@ -44,7 +44,7 @@
     "empty_field": "Empty field",
     "forbidden": "Access denied for this account",
     "internal": "Internal error",
-    "no_picture": "Image unavailable",
+    "no_picture": "No image",
     "camera_refused": "Camera refused",
     "not_a_recorder": "Not a Hikvision recorder",
     "not_found": "NVR not found",
