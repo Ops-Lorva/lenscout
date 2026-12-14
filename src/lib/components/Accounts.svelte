@@ -332,7 +332,7 @@
             <input id="r{i}-name" type="text" bind:value={r.name} placeholder={r.address.trim()} autocomplete="off" />
             <label for="r{i}-addr">{$_('nvr.field.address')}</label>
             <span class="addr">
-              <input id="r{i}-addr" type="text" bind:value={r.address} placeholder="192.168.1.20" inputmode="decimal" autocomplete="off" spellcheck="false" />
+              <input id="r{i}-addr" type="text" bind:value={r.address} placeholder="192.168.1.20" autocomplete="off" spellcheck="false" />
               <label class="check"><input type="checkbox" bind:checked={r.https} />{$_('nvr.field.https')}</label>
             </span>
             <label for="r{i}-login">{$_('nvr.field.login')}</label>
