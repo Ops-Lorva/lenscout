@@ -6,6 +6,22 @@ All notable changes to LenScout are documented here (EN/FR).
 Le format suit [Keep a Changelog](https://keepachangelog.com/), avec une section
 `### English` et `### Français` par version. SemVer.
 
+## [0.2.11] - 2026-12-14
+
+### English
+
+- **New: the NVR view now handles Dahua and Uniview recorders, and any other brand through ONVIF.** The brand is detected automatically when you add or open a recorder and is remembered. These three paths were written from the manufacturers' documentation and have not yet been tried on real hardware; the view says so next to the brand.
+- **New: a "Test" button** on each NVR of the account sheet shows the brand, the model and one image, with very few requests, before you open the mosaic.
+- Every brand gets the same care as Hikvision: one request at a time on a single connection, automatic pause when the recorder stops answering, and everything stops at the first refused password.
+- **Fixed:** a login that is accepted but has no right to a channel's image no longer sends a refused request at every opening.
+
+### Français
+
+- **Nouveau : la vue NVR gère les enregistreurs Dahua et Uniview, et toute autre marque par ONVIF.** La marque est détectée automatiquement à l'ajout ou à l'ouverture d'un enregistreur, puis retenue. Ces trois chemins ont été écrits d'après la documentation des fabricants et n'ont pas encore été essayés sur du vrai matériel ; la vue le signale à côté de la marque.
+- **Nouveau : un bouton « Tester »** sur chaque NVR de la fiche du compte affiche la marque, le modèle et une image, avec très peu de requêtes, avant d'ouvrir la mosaïque.
+- Toutes les marques sont ménagées comme Hikvision : une requête à la fois sur une seule connexion, pause automatique quand l'enregistreur ne répond plus, et arrêt au premier mot de passe refusé.
+- **Corrigé :** un identifiant accepté mais sans droit sur l'image d'un canal n'envoie plus une demande refusée à chaque ouverture.
+
 ## [0.2.10] - 2026-12-14
 
 ### English
