@@ -8,8 +8,8 @@ vi.mock('@tauri-apps/api/core', () => ({
   },
 }));
 import {
-  addRecorder, channelLabel, decodeMessage, gridColumns, isNvrModel, openRecorder, recorderAddress, recorderChoices, recorderRows,
-  recordersToSend, relaunchAfter, tileState, TileImages, watchRecorder,
+  addRecorder, brandName, canTest, channelLabel, decodeMessage, gridColumns, isNvrModel, jpegSrc, openRecorder, recorderAddress,
+  recorderChoices, recorderRows, recordersToSend, relaunchAfter, testRecorder, tileState, TileImages, untested, watchRecorder,
 } from './nvr';
 import { errorKey } from './errors';
 
@@ -164,4 +164,35 @@ test('une image par canal : la nouvelle URL révoque l’ancienne', () => {
   t.clear();
   expect(revoked.sort()).toEqual(['blob:1', 'blob:2', 'blob:3']);
   expect(shown).toEqual({});
+});
+
+test('la marque s’affiche sous son nom ; seul Hikvision a été essayé sur du vrai matériel', () => {
+  expect((['hikvision', 'dahua', 'uniview', 'onvif'] as const).map(brandName)).toEqual(['Hikvision', 'Dahua', 'Uniview', 'ONVIF']);
+  expect(untested('hikvision')).toBe(false);
+  for (const b of ['dahua', 'uniview', 'onvif'] as const) expect(untested(b)).toBe(true);
+  // Pas encore détectée : rien à dire.
+  expect(untested(null)).toBe(false);
+  expect(untested(undefined)).toBe(false);
+});
+
+test('« Tester » envoie la ligne telle que saisie ; un mot de passe inchangé reste côté Rust', async () => {
+  invoke.mockReset().mockResolvedValue({ brand: 'dahua', info: {}, channels: 2, image: 'AA==', image_error: null });
+  const row = { id: 'r1', name: 'NVR', address: ' 10.0.0.5 ', https: false, login: ' admin ', password: 'old', prefilled: 'old' };
+  await testRecorder(row);
+  expect(invoke).toHaveBeenLastCalledWith('cmd_nvr_test', { id: 'r1', address: '10.0.0.5', https: false, login: 'admin', password: null });
+  await testRecorder({ ...row, password: 'neuf' });
+  expect(invoke).toHaveBeenLastCalledWith('cmd_nvr_test', { id: 'r1', address: '10.0.0.5', https: false, login: 'admin', password: 'neuf' });
+  // Ligne neuve : son mot de passe saisi.
+  await testRecorder({ ...row, id: null, password: 'pw', prefilled: '' });
+  expect(invoke).toHaveBeenLastCalledWith('cmd_nvr_test', { id: null, address: '10.0.0.5', https: false, login: 'admin', password: 'pw' });
+  expect(jpegSrc('AA==')).toBe('data:image/jpeg;base64,AA==');
+});
+
+test('« Tester » n’est possible qu’avec adresse, identifiant et mot de passe (saisi ou rangé)', () => {
+  const row = { id: null, name: '', address: '10.0.0.5', https: false, login: 'admin', password: 'pw', prefilled: '' };
+  expect(canTest(row)).toBe(true);
+  expect(canTest({ ...row, password: '' })).toBe(false);
+  expect(canTest({ ...row, id: 'r1', password: '' })).toBe(true);
+  expect(canTest({ ...row, address: ' ' })).toBe(false);
+  expect(canTest({ ...row, login: '' })).toBe(false);
 });

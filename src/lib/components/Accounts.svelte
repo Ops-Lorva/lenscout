@@ -8,7 +8,9 @@
     withExtension, type AccountEntry, type ImportPlan, type ImportSummary,
   } from '#lib/api/accounts.ts';
   import { errorKey } from '#lib/api/errors.ts';
-  import { recorderPassword, recorderRows, recordersToSend, type RecorderRow } from '#lib/api/nvr.ts';
+  import {
+    brandName, canTest, jpegSrc, recorderPassword, recorderRows, recordersToSend, testRecorder, untested, type RecorderRow, type Tested,
+  } from '#lib/api/nvr.ts';
   import { accountList, refreshAccounts } from '#lib/stores/accounts.ts';
   import { clearStatusIf, openNvr, openSite, page, status, type Status } from '#lib/stores/nav.ts';
   import ImportSheet from './ImportSheet.svelte';
@@ -37,6 +39,8 @@
   // Enregistreurs (NVR) du compte, dans l'accordéon de la fiche (fermé à l'ouverture).
   let recs = $state<RecorderRow[]>([]);
   let recsOpen = $state(false);
+  // « Tester » par ligne (index) : en cours, résultat ou code d'erreur ; oublié quand la liste change.
+  let checks = $state<Record<number, { busy: boolean; result: Tested | null; error: string }>>({});
 
   const nameError = $derived(errorCode === 'error.duplicate_name' ? error : '');
   // Masque manquant : vu dès la saisie, ou rendu par Rust (même clé).
@@ -137,6 +141,7 @@
     exclusions = a?.exclusions ?? '';
     recs = recorderRows(a?.recorders ?? []);
     recsOpen = false;
+    checks = {};
     if (a?.has_secret) void reveal(a.id);
   }
 
@@ -157,6 +162,24 @@
   const addRecorderRow = () =>
     recs.push({ id: null, name: '', address: '', https: false, login: '', password: '', prefilled: '' });
 
+  function removeRecorderRow(i: number) {
+    recs.splice(i, 1);
+    checks = {};
+  }
+
+  /** Marque, identité et une image de la ligne telle que saisie ; Rust ménage l'enregistreur. */
+  async function check(i: number) {
+    const row = recs[i];
+    const id = editing;
+    checks[i] = { busy: true, result: null, error: '' };
+    try {
+      const result = await testRecorder(row);
+      if (editing === id && recs[i] === row) checks[i] = { busy: false, result, error: '' };
+    } catch (e) {
+      if (editing === id && recs[i] === row) checks[i] = { busy: false, result: null, error: `nvr.${errorKey(e)}` };
+    }
+  }
+
   /** Préremplit le mot de passe (masqué) ; ignoré si la fiche a changé ou a été fermée entre-temps, ou déjà saisi. */
   async function reveal(id: string) {
     try {
@@ -174,6 +197,7 @@
     password = '';
     prefilled = '';
     recs = [];
+    checks = {};
     showPassword = false;
     error = '';
     errorCode = '';
@@ -339,9 +363,26 @@
             <input id="r{i}-login" type="text" bind:value={r.login} autocomplete="off" spellcheck="false" />
             <label for="r{i}-pw">{$_('nvr.field.password')}</label>
             <PasswordInput id="r{i}-pw" bind:value={r.password} required={r.id === null} />
+            {#if checks[i] && !checks[i].busy}
+              {@const c = checks[i]}
+              <span class="full tested">
+                {#if c.result}
+                  {#if c.result.image}<img src={jpegSrc(c.result.image)} alt={$_('nvr.image')} />{/if}
+                  <span>
+                    <b>{brandName(c.result.brand)}</b>{#if c.result.info.model}&nbsp;{c.result.info.model}{/if}
+                    {#if untested(c.result.brand)}<span class="untested">{$_('nvr.untested')}</span>{/if}
+                    <span class="dim">{$_('nvr.channels', { values: { count: c.result.channels } })}</span>
+                    {#if c.result.image_error}<span class="bad">{$_(`nvr.error.${c.result.image_error}`)}</span>{/if}
+                  </span>
+                {:else}<span class="bad">{$_(c.error)}</span>{/if}
+              </span>
+            {/if}
             <span class="full racts">
+              <button class="mini" type="button" onclick={() => check(i)} disabled={!canTest(r) || checks[i]?.busy}>
+                {#if checks[i]?.busy}<span class="spin"></span>{/if}{$_('nvr.test')}
+              </button>
               {#if r.id}<button class="mini" type="button" onclick={() => { if (r.id) openNvr({ id: r.id }); }}>{$_('nvr.seeCameras')}</button>{/if}
-              <button class="mini" type="button" onclick={() => recs.splice(i, 1)}>{$_('nvr.remove')}</button>
+              <button class="mini" type="button" onclick={() => removeRecorderRow(i)}>{$_('nvr.remove')}</button>
             </span>
           </div>
         {/each}
@@ -388,6 +429,12 @@
   .nvr .check { display: inline-flex; align-items: center; gap: 4px; flex: none; }
   .nvr .check input { width: auto; margin: 0; }
   .nvr .racts { display: flex; justify-content: flex-end; gap: 4px; }
+  /* Résultat de « Tester » : une vignette et l'identité, sur une ligne. */
+  .nvr .tested { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--text-ink2); }
+  .nvr .tested img { flex: none; width: 88px; aspect-ratio: 11 / 9; object-fit: contain; background: #000; border-radius: 4px; }
+  .nvr .tested .dim, .nvr .tested .untested { color: var(--text-2); margin-left: 6px; }
+  .nvr .tested .untested { font-size: 11px; }
+  .nvr .tested .bad { color: var(--err); margin-left: 6px; }
   /* Œil du mot de passe, dans le champ à droite. */
   .pw { position: relative; display: block; }
   .pw input { padding-right: 30px; }

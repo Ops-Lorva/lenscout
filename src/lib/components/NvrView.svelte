@@ -3,8 +3,8 @@
   import { _ } from 'svelte-i18n';
   import { errorKey } from '#lib/api/errors.ts';
   import {
-    addRecorder, channelLabel, closeRecorder, gridColumns, openRecorder, recorderChoices, relaunchAfter, stopWatch, tileState, TileImages,
-    watchRecorder, type Direct, type Listing, type NvrChannel,
+    addRecorder, brandName, channelLabel, closeRecorder, gridColumns, openRecorder, recorderChoices, relaunchAfter, stopWatch, tileState,
+    TileImages, untested, watchRecorder, type Direct, type Listing, type NvrChannel,
   } from '#lib/api/nvr.ts';
   import { accountList, ensureAccounts, refreshAccounts } from '#lib/stores/accounts.ts';
   import { clearStatusIf, nvrRequest, status, type Status } from '#lib/stores/nav.ts';
@@ -244,6 +244,7 @@
   {/if}
   {#if listing}
     <span class="info">
+      <span>{brandName(listing.brand)}{#if untested(listing.brand)}<span class="untested">{$_('nvr.untested')}</span>{/if}</span>
       {#if listing.info.model}<b>{listing.info.model}</b>{/if}
       {#if listing.info.firmware}<span class="m">{listing.info.firmware}</span>{/if}
       <span>{$_('nvr.channels', { values: { count: channels.length } })}</span>
@@ -318,6 +319,8 @@
   .info { display: inline-flex; align-items: baseline; gap: 10px; color: var(--text-2); font-size: 13px; }
   .info b { color: var(--text); font-weight: 500; }
   .info .m { color: var(--cool); }
+  /* Marque d'après sa documentation seulement : mention discrète. */
+  .info .untested { margin-left: 6px; font-size: 11px; color: var(--text-2); }
   .err { margin: 10px 24px 0; }
   /* La mosaïque tient dans la zone : largeur bornée par la hauteur via le ratio des images (704x576). */
   .stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 16px 24px 24px; container-type: size; }

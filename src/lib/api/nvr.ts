@@ -1,5 +1,14 @@
 import { Channel as IpcChannel, invoke } from '@tauri-apps/api/core';
 
+/** Miroir de `nvr::Brand` : langage de l'enregistreur, détecté par Rust. */
+export type Brand = 'hikvision' | 'dahua' | 'uniview' | 'onvif';
+
+/** Noms propres, non traduits. */
+const BRAND_NAMES: Record<Brand, string> = { hikvision: 'Hikvision', dahua: 'Dahua', uniview: 'Uniview', onvif: 'ONVIF' };
+export const brandName = (b: Brand): string => BRAND_NAMES[b];
+/** Seul Hikvision a été essayé sur du vrai matériel ; les autres le disent, discrètement. */
+export const untested = (b: Brand | null | undefined): boolean => !!b && b !== 'hikvision';
+
 /** Miroir de `Recorder` (recorders.rs), rangé dans son compte : jamais le mot de passe, sauf `recorderPassword`. */
 export interface Recorder {
   id: string;
@@ -8,6 +17,8 @@ export interface Recorder {
   address: string;
   https: boolean;
   login: string;
+  /** Détectée à la première ouverture ; `null` avant. */
+  brand?: Brand | null;
 }
 
 /** Miroir de `RecorderIn` : `id` `null` = nouveau ; `password` `null` = inchangé. */
@@ -59,10 +70,42 @@ export interface NvrChannel {
   online: boolean | null;
 }
 
+export interface RecorderInfo {
+  name: string | null;
+  model: string | null;
+  firmware: string | null;
+}
+
 export interface Listing {
-  info: { name: string | null; model: string | null; firmware: string | null };
+  info: RecorderInfo;
+  brand: Brand;
   channels: NvrChannel[];
 }
+
+/** Miroir de `Tested` : « Tester » de la fiche, une image en base64 ou le code de son échec. */
+export interface Tested {
+  brand: Brand;
+  info: RecorderInfo;
+  channels: number;
+  image: string | null;
+  image_error: string | null;
+}
+
+/** Ligne testable : adresse, identifiant, et un mot de passe saisi ou rangé. */
+export const canTest = (r: RecorderRow): boolean =>
+  r.address.trim() !== '' && r.login.trim() !== '' && (r.password !== '' || r.id !== null);
+
+/** Marque, identité et UNE image, sans ouvrir la mosaïque ; mot de passe inchangé : celui rangé, lu par Rust. */
+export const testRecorder = (r: RecorderRow) =>
+  invoke<Tested>('cmd_nvr_test', {
+    id: r.id,
+    address: r.address.trim(),
+    https: r.https,
+    login: r.login.trim(),
+    password: r.password === '' || (r.id !== null && r.password === r.prefilled) ? null : r.password,
+  });
+
+export const jpegSrc = (b64: string): string => `data:image/jpeg;base64,${b64}`;
 
 /** Enregistreur saisi dans le Cadrage sans être enregistré. */
 export interface Direct {

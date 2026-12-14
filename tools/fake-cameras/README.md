@@ -266,14 +266,16 @@ python3 -I emulate.py --selftest
   sur loopback, mais LenScout, lui, ne balaie **que** le port 80 : le vrai test
   se fait bien en `sudo … --config fleet.json`.
 
-## 7. Faux enregistreur Hikvision (mosaïque NVR)
+## 7. Faux enregistreur (mosaïque NVR)
 
-`fake_nvr.py` imite un vieil enregistreur 16 voies pour l'onglet NVR : mêmes URL
+`fake_nvr.py` imite un vieil enregistreur Hikvision 16 voies pour l'onglet NVR : mêmes URL
 ISAPI que le vrai (`deviceInfo`, `InputProxy/channels` et `/status`, images
 `StreamingProxy/channels/<N>01/picture` et `Streaming/channels/<N>01/picture`,
 403 sur la liste des flux et `httpPreview`), Digest, verrouillage après
-`--lock-after` échecs, refus de tout `PUT`/`POST`/`DELETE`. Les images sont des
-mires de synthèse (Pillow si présent, sinon une image unie).
+`--lock-after` échecs, refus de tout `PUT`/`POST`/`DELETE` (sauf les actions SOAP
+`Get…` en `--brand onvif`). Les images sont des mires de synthèse (Pillow si
+présent, sinon une image unie). `--brand dahua`, `uniview` ou `onvif` : un
+enregistreur de cette marque, pour la détection, « Tester » et la mesure de charge.
 
 ```sh
 python3 fake_nvr.py --port 8090 --channels 16 --offline 5,12
@@ -287,6 +289,10 @@ python3 fake_nvr.py --port 8090 --channels 16 --offline 5,12
 # --nonce-ttl 30    : nonce Digest périmé au bout de 30 s (401 stale=true)
 # --outage-at 60 --outage-for 40 : panne (plus aucune réponse) de 60 à 100 s
 # --stats 10        : ligne STATS (requêtes et connexions TCP) toutes les 10 s
+# --brand dahua|uniview|onvif : les chemins de cette marque au lieu d'ISAPI (d'après leur
+#                     documentation, comme LenScout les lit) ; ONVIF annonce une adresse
+#                     interne (198.51.100.7) dans ses XAddr et URI d'image
+# --onvif-token     : ONVIF en WS-UsernameToken seul (faute NotAuthorized sans jeton)
 ```
 
 Dans LenScout : Comptes > Modifier un compte > NVR > Ajouter, adresse `127.0.0.1:8090`, identifiant
