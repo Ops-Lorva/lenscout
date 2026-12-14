@@ -6,6 +6,20 @@ All notable changes to LenScout are documented here (EN/FR).
 Le format suit [Keep a Changelog](https://keepachangelog.com/), avec une section
 `### English` et `### Français` par version. SemVer.
 
+## [0.2.8] - 2026-12-13
+
+### English
+
+- **New: view a recorder's cameras from LenScout.** Add a Hikvision NVR to an account (address, login, password) under a new "NVR" section of the account sheet, then open Framing > NVR to see a mosaic of its channels with their name and state; click a camera to enlarge it. Works on old recorders that no longer open in a browser.
+- The view is read-only and gentle on the recorder: slow refresh on the mosaic, faster on the enlarged camera, and everything stops when you leave the screen.
+- A device recognised as a recorder in Network and Site now offers "View cameras".
+
+### Français
+
+- **Nouveau : voir les caméras d'un enregistreur depuis LenScout.** Ajoutez un NVR Hikvision à un compte (adresse, identifiant, mot de passe) dans la nouvelle section « NVR » de la fiche du compte, puis ouvrez Cadrage > NVR pour voir la mosaïque de ses canaux avec leur nom et leur état ; un clic agrandit une caméra. Fonctionne sur les vieux enregistreurs qui ne s'ouvrent plus dans un navigateur.
+- La vue est en lecture seule et ménage l'enregistreur : rafraîchissement lent en mosaïque, plus rapide sur la caméra agrandie, et tout s'arrête quand on quitte l'écran.
+- Un appareil reconnu comme enregistreur dans Réseau et Site propose « Voir les caméras ».
+
 ## [0.2.7] - 2026-11-20
 
 ### English
