@@ -8,11 +8,14 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::AccountError;
+use crate::nvr::Brand;
 use crate::seal;
 use crate::secret::Secret;
 
 /// Ce que l'écran voit d'un enregistreur : jamais le mot de passe.
-/// `address` = `hôte[:port]`, normalisée par `parse_address`.
+/// `address` = `hôte[:port]`, normalisée par `parse_address`. `brand` :
+/// détectée à la première ouverture (`None` avant, ou depuis que l'adresse a
+/// changé).
 #[derive(Serialize, Clone, PartialEq)]
 pub struct Recorder {
     pub id: String,
@@ -20,6 +23,7 @@ pub struct Recorder {
     pub address: String,
     pub https: bool,
     pub login: String,
+    pub brand: Option<Brand>,
 }
 
 // Comme `Account` : l'identifiant est scellé dans le fichier, il ne sort pas
@@ -32,6 +36,7 @@ impl fmt::Debug for Recorder {
             .field("address", &self.address)
             .field("https", &self.https)
             .field("login", &"***")
+            .field("brand", &self.brand)
             .finish()
     }
 }
@@ -132,7 +137,8 @@ pub fn parse_address(input: &str, https: bool) -> Result<(String, bool), Account
 /// La liste envoyée par la fiche, vérifiée contre celle du carnet : adresse
 /// lisible, identifiant présent, mot de passe pour un nouveau, noms uniques
 /// dans le compte (un nom vide prend l'adresse). Un `id` inconnu est traité
-/// comme un nouveau.
+/// comme un nouveau. La marque détectée reste tant que l'adresse et le
+/// schéma ne bougent pas.
 pub(crate) fn resolve(existing: &[Stored], list: Vec<RecorderIn>) -> Result<Vec<Stored>, AccountError> {
     let mut out: Vec<Stored> = Vec::new();
     for r in list {
@@ -155,7 +161,8 @@ pub(crate) fn resolve(existing: &[Stored], list: Vec<RecorderIn>) -> Result<Vec<
             (None, None) => return Err(AccountError::EmptyField),
         };
         let id = before.map_or_else(|| uuid::Uuid::new_v4().to_string(), |b| b.recorder.id.clone());
-        out.push(Stored { recorder: Recorder { id, name, address, https, login: login.to_string() }, password });
+        let brand = before.filter(|b| b.recorder.address == address && b.recorder.https == https).and_then(|b| b.recorder.brand);
+        out.push(Stored { recorder: Recorder { id, name, address, https, login: login.to_string(), brand }, password });
     }
     Ok(out)
 }
@@ -175,6 +182,9 @@ pub(crate) fn to_json(list: &[Stored], with_id: bool) -> serde_json::Value {
             if with_id {
                 v["id"] = s.recorder.id.clone().into();
             }
+            if let Some(brand) = s.recorder.brand {
+                v["brand"] = serde_json::to_value(brand).unwrap_or_default();
+            }
             v
         })
         .collect()
@@ -183,6 +193,7 @@ pub(crate) fn to_json(list: &[Stored], with_id: bool) -> serde_json::Value {
 /// Enregistreurs d'un compte lu (`recorders`, absent des fichiers plus
 /// anciens). Un enregistreur illisible (scellé abîmé, adresse refusée) est
 /// écarté plutôt que de faire échouer tout le carnet. Sans id : un neuf.
+/// Marque absente ou inconnue de cette version : à détecter.
 pub(crate) fn read_json(a: &serde_json::Value) -> Vec<Stored> {
     let open = |v: &serde_json::Value| v.as_str().and_then(|s| String::from_utf8(seal::open(s).ok()?).ok());
     a.get("recorders")
@@ -195,7 +206,8 @@ pub(crate) fn read_json(a: &serde_json::Value) -> Vec<Stored> {
                     let password = Secret::new(open(&r["password"]).filter(|p| !p.is_empty())?);
                     let id = r["id"].as_str().map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string);
                     let name = r["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| address.clone(), str::to_string);
-                    Some(Stored { recorder: Recorder { id, name, address, https, login }, password })
+                    let brand = serde_json::from_value(r["brand"].clone()).ok();
+                    Some(Stored { recorder: Recorder { id, name, address, https, login, brand }, password })
                 })
                 .collect()
         })
@@ -225,6 +237,7 @@ pub(crate) fn merge(list: &mut Vec<Stored>, incoming: Vec<Stored>) -> bool {
 mod tests {
     use super::*;
     use crate::accounts::{AccountBook, AccountNetwork, Choice};
+    use crate::nvr::Brand;
     use crate::testing::TmpDir;
     use std::collections::HashMap;
 
@@ -387,8 +400,53 @@ mod tests {
     }
 
     #[test]
+    fn the_detected_brand_is_kept_with_the_recorder_until_its_address_changes() {
+        let dir = TmpDir::new("lenscout-recorders");
+        let mut b = book(&dir);
+        let acc = b
+            .create_full("Site A", "root", Secret::new("x".into()), AccountNetwork::default(), vec![
+                rin("A", "10.0.0.5", Some(PWD)),
+                rin("B", "10.0.0.6", Some(PWD)),
+            ])
+            .unwrap();
+        let ids: Vec<String> = b.recorders(&acc.id).unwrap().into_iter().map(|r| r.id).collect();
+        // Fichier d'avant : pas de marque.
+        assert_eq!(b.recorders(&acc.id).unwrap()[0].brand, None);
+        b.set_recorder_brand(&ids[0], Brand::Dahua).unwrap();
+        b.set_recorder_brand(&ids[1], Brand::Onvif).unwrap();
+        assert!(matches!(b.set_recorder_brand("zzz", Brand::Dahua), Err(AccountError::NotFound)));
+        let again = book(&dir);
+        let list = again.recorders(&acc.id).unwrap();
+        assert_eq!((list[0].brand, list[1].brand), (Some(Brand::Dahua), Some(Brand::Onvif)));
+        // La fiche renvoie la liste : même adresse, marque gardée ; autre adresse, à redétecter.
+        let mut b = again;
+        let keep = RecorderIn { id: Some(ids[0].clone()), ..rin("A", "10.0.0.5", None) };
+        let moved = RecorderIn { id: Some(ids[1].clone()), ..rin("B", "10.0.0.9", None) };
+        b.update_full(&acc.id, "Site A", "root", None, AccountNetwork::default(), Some(vec![keep, moved])).unwrap();
+        let list = book(&dir).recorders(&acc.id).unwrap();
+        assert_eq!((list[0].brand, list[1].brand), (Some(Brand::Dahua), None));
+        // HTTPS coché : un autre service, redétecté aussi.
+        let https = RecorderIn { id: Some(ids[0].clone()), https: true, ..rin("A", "10.0.0.5", None) };
+        b.update_full(&acc.id, "Site A", "root", None, AccountNetwork::default(), Some(vec![https])).unwrap();
+        assert_eq!(book(&dir).recorders(&acc.id).unwrap()[0].brand, None);
+    }
+
+    #[test]
+    fn a_brand_unknown_to_this_version_reads_as_undetected() {
+        let a = serde_json::json!({ "recorders": [
+            { "id": "r1", "name": "A", "address": "10.0.0.5", "login": seal::seal(b"admin"), "password": seal::seal(PWD.as_bytes()), "brand": "inconnue" },
+            { "id": "r2", "name": "B", "address": "10.0.0.6", "login": seal::seal(b"admin"), "password": seal::seal(PWD.as_bytes()), "brand": "uniview" },
+        ] });
+        let list = read_json(&a);
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].recorder.brand, list[1].recorder.brand), (None, Some(Brand::Uniview)));
+        assert_eq!(to_json(&list, true)[1]["brand"], "uniview");
+        assert!(to_json(&list, true)[0].get("brand").is_none());
+    }
+
+    #[test]
     fn debug_never_shows_login_or_password() {
-        let r = Recorder { id: "1".into(), name: "A".into(), address: "10.0.0.5".into(), https: false, login: "installateur".into() };
+        let r = Recorder { id: "1".into(), name: "A".into(), address: "10.0.0.5".into(), https: false, login: "installateur".into(), brand: None };
         let i = rin("A", "10.0.0.5", Some(PWD));
         let shown = format!("{r:?} {i:?}");
         assert!(!shown.contains("installateur") && !shown.contains("admin") && !shown.contains(PWD), "{shown}");

@@ -29,6 +29,8 @@ enum Reply {
 struct Route {
     method: Method,
     prefix: String,
+    /// Le corps de la requête doit contenir ce texte (SOAP : l'action).
+    needle: Option<String>,
     reply: Reply,
 }
 
@@ -53,6 +55,18 @@ impl FakeHttp {
         self.routes.push(Route {
             method,
             prefix: path_prefix.to_string(),
+            needle: None,
+            reply: Reply::Full(status, body.into()),
+        });
+        self
+    }
+
+    /// Comme `on`, pour une requête dont le corps contient `needle`.
+    pub fn on_body(mut self, method: Method, path_prefix: &str, needle: &str, status: u16, body: impl Into<Vec<u8>>) -> Self {
+        self.routes.push(Route {
+            method,
+            prefix: path_prefix.to_string(),
+            needle: Some(needle.to_string()),
             reply: Reply::Full(status, body.into()),
         });
         self
@@ -62,6 +76,7 @@ impl FakeHttp {
         self.routes.push(Route {
             method: Method::Get,
             prefix: path_prefix.to_string(),
+            needle: None,
             reply: Reply::Stream(content_type.to_string(), chunks),
         });
         self
@@ -82,9 +97,10 @@ impl FakeHttp {
 
     fn route(&self, req: &HttpRequest) -> Result<&Route, NetError> {
         let path = path_of(&req.url);
+        let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default());
         self.routes
             .iter()
-            .find(|r| r.method == req.method && path.starts_with(&r.prefix))
+            .find(|r| r.method == req.method && path.starts_with(&r.prefix) && r.needle.as_ref().is_none_or(|n| body.contains(n.as_str())))
             .ok_or_else(|| NetError::Unreachable(format!("route inconnue : {path}")))
     }
 }

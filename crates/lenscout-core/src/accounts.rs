@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::nvr::Brand;
 use crate::recorders::{self, Recorder, RecorderIn};
 use crate::seal;
 use crate::site_survey::device::{DeviceKind, SeenDevice};
@@ -1496,6 +1497,20 @@ impl AccountBook {
         self.write(&next)?;
         self.entries = next;
         Ok(added)
+    }
+
+    /// Range la marque détectée d'un enregistreur (sans écrire si rien ne change).
+    pub fn set_recorder_brand(&mut self, recorder_id: &str, brand: Brand) -> Result<(), AccountError> {
+        if self.stored_recorder(recorder_id)?.recorder.brand == Some(brand) {
+            return Ok(());
+        }
+        let mut next = self.entries.clone();
+        for r in next.iter_mut().flat_map(|e| e.recorders.iter_mut()).filter(|r| r.recorder.id == recorder_id) {
+            r.recorder.brand = Some(brand);
+        }
+        self.write(&next)?;
+        self.entries = next;
+        Ok(())
     }
 
     /// Un enregistreur, de n'importe quel compte, avec ses identifiants.

@@ -10,7 +10,10 @@
 //!
 //! Le repli sur les caméras (`nvr::Fallback`), lui, envoie le mot de passe
 //! du COMPTE vers des adresses que donne l'enregistreur : mêmes protections
-//! que les commandes caméra (`SiteAccess`).
+//! que les commandes caméra (`SiteAccess`). Hikvision seulement.
+//!
+//! La marque de l'enregistreur se détecte à l'ouverture (`nvr::open`) et se
+//! range avec lui : la fois suivante, elle est essayée d'abord.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -22,12 +25,14 @@ use lenscout_core::accounts::{AccountBook, AccountError};
 use lenscout_core::discovery::arp::ScanInterface;
 use lenscout_core::http_client::RecorderHttp;
 use lenscout_core::login_test::DenialLog;
-use lenscout_core::nvr::{self, AuthGate, Breaker, CameraAccess, Channel, Event, Fallback, Guards, Listing, NvrError, Source, Target};
+use lenscout_core::nvr::{
+    self, AuthGate, Brand, Breaker, CameraAccess, Channel, Device, Event, Fallback, Guards, Listing, NvrError, RecorderInfo, Source, Target,
+};
 use lenscout_core::recorders::parse_address;
 use lenscout_core::route::{Routes, SystemRoutes};
 use lenscout_core::secret::Secret;
 use lenscout_core::transport::{CameraHttp, Credentials, NetError};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::State;
 use tauri::ipc::{Channel as IpcChannel, InvokeResponseBody};
 use tokio_util::sync::CancellationToken;
@@ -63,6 +68,8 @@ fn nvr_code(e: &NvrError) -> &'static str {
         NvrError::Paused(_) => "paused",
         NvrError::DeviceError => "no_picture",
         NvrError::CameraRefused => "camera_refused",
+        // Jamais remonté par la boucle ; une image pas encore là.
+        NvrError::Pending => "no_picture",
         NvrError::Net(NetError::InsecureBasic) => "auth_insecure",
         NvrError::Net(NetError::Status(403)) => "forbidden",
         NvrError::Net(NetError::Status(_)) => "not_a_recorder",
@@ -85,11 +92,12 @@ pub struct Direct {
 }
 
 /// L'enregistreur ouvert : identifiants en mémoire le temps de la visite,
-/// canaux lus à l'ouverture, source d'image apprise par canal, et le client
-/// HTTP de l'ouverture, gardé pour tous les suivis (une connexion, un défi
-/// Digest : voir `RecorderHttp`).
+/// marque et canaux lus à l'ouverture, source d'image apprise par canal, et
+/// le client HTTP de l'ouverture, gardé pour tous les suivis (une connexion,
+/// un défi Digest : voir `RecorderHttp`).
 struct Session {
     http: Arc<dyn CameraHttp>,
+    device: Device,
     base: String,
     creds: Credentials,
     guards: Guards,
@@ -193,25 +201,29 @@ impl NvrState {
 }
 
 /// Ouvre l'enregistreur : la session précédente se ferme d'abord, puis
-/// identité et canaux sont lus (requêtes une à une, arrêt au premier refus).
-/// Disjoncteur ouvert : `paused`, sans requête et sans rien fermer
-/// (« Actualiser » ne contourne pas la pause). `cameras` : identifiants du
-/// compte et accès aux caméras, pour le repli ; `None` en saisie directe.
+/// marque (`known` essayée d'abord), identité et canaux sont lus (requêtes
+/// une à une, arrêt au premier refus). Disjoncteur ouvert : `paused`, sans
+/// requête et sans rien fermer (« Actualiser » ne contourne pas la pause).
+/// `cameras` : identifiants du compte et accès aux caméras, pour le repli
+/// d'un Hikvision ; `None` en saisie directe.
 pub(crate) async fn open_with(
     state: &NvrState,
     http: Arc<dyn CameraHttp>,
     base: String,
     creds: Credentials,
     cameras: Option<(Credentials, Arc<dyn CameraAccess>)>,
+    known: Option<Brand>,
 ) -> Result<Listing, String> {
     let guards = state.guards(&base, &creds);
     if guards.breaker.paused_for().is_some() {
         return Err("paused".into());
     }
     state.close();
-    let listing = nvr::list(http.as_ref(), &base, &creds, &guards).await.map_err(|e| nvr_code(&e).to_string())?;
-    let fallback = cameras.map(|(account, access)| Arc::new(Fallback::new(account, access, listing.cameras.clone())));
-    let session = Session { http, base, creds, guards, channels: listing.channels.clone(), sources: Mutex::new(HashMap::new()), fallback };
+    let nvr::Opened { listing, device } = nvr::open(http.as_ref(), &base, &creds, &guards, known).await.map_err(|e| nvr_code(&e).to_string())?;
+    let fallback = cameras
+        .filter(|_| device.brand() == Brand::Hikvision)
+        .map(|(account, access)| Arc::new(Fallback::new(account, access, listing.cameras.clone())));
+    let session = Session { http, device, base, creds, guards, channels: listing.channels.clone(), sources: Mutex::new(HashMap::new()), fallback };
     *state.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(session));
     Ok(listing)
 }
@@ -250,7 +262,15 @@ pub(crate) async fn watch_with(
         state.stop();
         return Err("not_found".into());
     };
-    let target = Target { http: s.http.as_ref(), base: &s.base, creds: &s.creds, guards: &s.guards, sources: &s.sources, fallback: s.fallback.as_ref() };
+    let target = Target {
+        http: s.http.as_ref(),
+        base: &s.base,
+        creds: &s.creds,
+        guards: &s.guards,
+        sources: &s.sources,
+        fallback: s.fallback.as_ref(),
+        device: &s.device,
+    };
     let gone = token.clone();
     nvr::watch(&target, &s.channels, focus, token, |e| {
         let msg = match e {
@@ -268,8 +288,9 @@ pub(crate) async fn watch_with(
 
 /// Ouvre un enregistreur enregistré (`id`) ou saisi (`direct`) et rend son
 /// identité et ses canaux. Codes : ceux de `nvr_code` et de `book_code`.
-/// Enregistré : le repli sur les caméras, avec les identifiants de son
-/// compte (sans eux, compte à ressaisir : pas de repli).
+/// Enregistré : sa marque rangée essayée d'abord, la marque détectée rangée
+/// ensuite ; le repli sur les caméras d'un Hikvision, avec les identifiants
+/// de son compte (sans eux, compte à ressaisir : pas de repli).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_nvr_open(
@@ -282,13 +303,15 @@ pub async fn cmd_nvr_open(
     logins: State<'_, LoginTestState>,
 ) -> Result<Listing, String> {
     let mut cameras = None;
-    let (base, creds) = match (id, direct) {
+    let mut known = None;
+    let (base, creds) = match (&id, direct) {
         (Some(id), _) => {
             let (recorder, creds, account) = {
                 let book = lock(&accounts)?;
-                let (recorder, creds) = book.recorder(&id).map_err(book_code)?;
-                (recorder, creds, book.cameras_credentials(&id).ok())
+                let (recorder, creds) = book.recorder(id).map_err(book_code)?;
+                (recorder, creds, book.cameras_credentials(id).ok())
             };
+            known = recorder.brand;
             if let Some(account) = account {
                 let held = join.temp();
                 let ifaces = tauri::async_runtime::spawn_blocking(move || guard_interfaces_now(held))
@@ -311,7 +334,87 @@ pub async fn cmd_nvr_open(
         }
         (None, None) => return Err("not_found".into()),
     };
-    open_with(&nvr, Arc::new(RecorderHttp::new(HTTP_TIMEOUT)), base, creds, cameras).await
+    let listing = open_with(&nvr, Arc::new(RecorderHttp::new(HTTP_TIMEOUT)), base, creds, cameras, known).await?;
+    if let Some(id) = id
+        && known != Some(listing.brand)
+    {
+        // Pas rangée (carnet illisible…) : elle sera redétectée, rien de plus.
+        let _ = lock(&accounts)?.set_recorder_brand(&id, listing.brand);
+    }
+    Ok(listing)
+}
+
+/// Résultat de « Tester » : marque, identité, nombre de canaux, et une image
+/// (JPEG en base64) ou le code de son échec.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Tested {
+    pub brand: Brand,
+    pub info: RecorderInfo,
+    pub channels: usize,
+    pub image: Option<String>,
+    pub image_error: Option<String>,
+}
+
+/// Teste un enregistreur sans l'ouvrir : marque, identité, puis UNE image
+/// du premier canal (deux requêtes pour un ONVIF, qui demande d'abord son
+/// URI). Mêmes protections que l'ouverture (portillon, disjoncteur, client
+/// à une connexion), session ouverte laissée telle quelle. Un refus sur
+/// l'image arrête comme un refus à l'identité.
+pub(crate) async fn test_with(state: &NvrState, http: Arc<dyn CameraHttp>, base: String, creds: Credentials, known: Option<Brand>) -> Result<Tested, String> {
+    let guards = state.guards(&base, &creds);
+    if guards.breaker.paused_for().is_some() {
+        return Err("paused".into());
+    }
+    let code = |e: NvrError| nvr_code(&e).to_string();
+    let nvr::Opened { listing, device } = nvr::open(http.as_ref(), &base, &creds, &guards, known).await.map_err(code)?;
+    let (image, image_error) = match device.first_picture(http.as_ref(), &base, &creds, &guards, &listing.channels).await {
+        Ok(jpeg) => {
+            use base64::Engine;
+            (Some(base64::engine::general_purpose::STANDARD.encode(&jpeg)), None)
+        }
+        Err(e @ (NvrError::Auth | NvrError::Locked)) => return Err(code(e)),
+        Err(e) => (None, Some(code(e))),
+    };
+    Ok(Tested { brand: listing.brand, info: listing.info, channels: listing.channels.len(), image, image_error })
+}
+
+/// « Tester » de la fiche du compte, sur la ligne telle que saisie : sans
+/// mot de passe, celui rangé de l'enregistreur `id`. La marque trouvée est
+/// rangée si l'adresse n'a pas bougé.
+#[tauri::command]
+pub async fn cmd_nvr_test(
+    id: Option<String>,
+    address: String,
+    https: bool,
+    login: String,
+    password: Option<Secret>,
+    accounts: State<'_, Mutex<AccountBook>>,
+    nvr: State<'_, NvrState>,
+) -> Result<Tested, String> {
+    let (address, https) = parse_address(&address, https).map_err(book_code)?;
+    let login = login.trim().to_string();
+    let (password, stored) = {
+        let book = lock(&accounts)?;
+        let stored = id.as_deref().and_then(|id| book.recorder(id).ok());
+        let password = match (password.filter(|p| !p.expose().is_empty()), &stored) {
+            (Some(p), _) => p,
+            (None, Some((_, c))) => c.password.clone(),
+            (None, None) => return Err("empty_field".into()),
+        };
+        (password, stored.map(|(r, _)| r).filter(|r| r.address == address && r.https == https))
+    };
+    if login.is_empty() {
+        return Err("empty_field".into());
+    }
+    let scheme = if https { "https" } else { "http" };
+    let known = stored.as_ref().and_then(|r| r.brand);
+    let tested = test_with(&nvr, Arc::new(RecorderHttp::new(HTTP_TIMEOUT)), format!("{scheme}://{address}"), Credentials { login, password }, known).await?;
+    if let Some(r) = stored
+        && r.brand != Some(tested.brand)
+    {
+        let _ = lock(&accounts)?.set_recorder_brand(&r.id, tested.brand);
+    }
+    Ok(tested)
 }
 
 /// Rafraîchit la mosaïque (`focus` absent) ou un canal agrandi, jusqu'à
@@ -389,7 +492,7 @@ mod tests {
     async fn open_then_watch_streams_frames_and_failures() {
         let state = NvrState::default();
         let http = Arc::new(recorder());
-        let listing = open_with(&state, http.clone(), BASE.into(), creds("pw"), None).await.unwrap();
+        let listing = open_with(&state, http.clone(), BASE.into(), creds("pw"), None, None).await.unwrap();
         assert_eq!(listing.channels.len(), 2);
         let sent = Arc::new(Mutex::new(Vec::new()));
         let seen = sent.clone();
@@ -418,15 +521,15 @@ mod tests {
     async fn two_refusals_lock_these_credentials_until_others_are_given() {
         let state = NvrState::default();
         let refused = Arc::new(FakeHttp::new().on(Method::Get, "/", 401, ""));
-        assert_eq!(open_with(&state, refused.clone(), BASE.into(), creds("bad"), None).await, Err("auth_failed".to_string()));
-        assert_eq!(open_with(&state, refused.clone(), BASE.into(), creds("bad"), None).await, Err("auth_failed".to_string()));
-        assert_eq!(open_with(&state, refused.clone(), BASE.into(), creds("bad"), None).await, Err("auth_locked".to_string()));
+        assert_eq!(open_with(&state, refused.clone(), BASE.into(), creds("bad"), None, None).await, Err("auth_failed".to_string()));
+        assert_eq!(open_with(&state, refused.clone(), BASE.into(), creds("bad"), None, None).await, Err("auth_failed".to_string()));
+        assert_eq!(open_with(&state, refused.clone(), BASE.into(), creds("bad"), None, None).await, Err("auth_locked".to_string()));
         assert_eq!(refused.requests().len(), 2);
         // Un autre mot de passe : un autre essai.
-        assert!(open_with(&state, Arc::new(recorder()), BASE.into(), creds("good"), None).await.is_ok());
+        assert!(open_with(&state, Arc::new(recorder()), BASE.into(), creds("good"), None, None).await.is_ok());
         // Un refus ferme la session précédente.
         assert!(state.current().is_some());
-        let _ = open_with(&state, refused.clone(), BASE.into(), creds("other"), None).await;
+        let _ = open_with(&state, refused.clone(), BASE.into(), creds("other"), None, None).await;
         assert!(state.current().is_none());
     }
 
@@ -439,7 +542,7 @@ mod tests {
     #[tokio::test]
     async fn a_gone_webview_stops_the_watch() {
         let state = NvrState::default();
-        open_with(&state, Arc::new(recorder()), BASE.into(), creds("pw"), None).await.unwrap();
+        open_with(&state, Arc::new(recorder()), BASE.into(), creds("pw"), None, None).await.unwrap();
         let r = tokio::time::timeout(Duration::from_secs(5), watch_with(&state, Some(1), |_| Err(()))).await;
         assert_eq!(r.unwrap(), Ok(()));
     }
@@ -448,7 +551,7 @@ mod tests {
     async fn a_silent_recorder_pauses_and_refresh_does_not_get_around_it() {
         let state = Arc::new(NvrState::default());
         let up = Arc::new(recorder());
-        open_with(&state, up.clone(), BASE.into(), creds("pw"), None).await.unwrap();
+        open_with(&state, up.clone(), BASE.into(), creds("pw"), None, None).await.unwrap();
         // L'enregistreur se tait : on remplace le client de la session par un muet.
         let down = Arc::new(FakeHttp::new());
         state.session.lock().unwrap().as_mut().map(|s| Arc::get_mut(s).map(|s| s.http = down.clone()));
@@ -471,20 +574,20 @@ mod tests {
         assert_eq!(sent.lock().unwrap().clone(), vec![r#"{"paused":30}"#.to_string()]);
         // « Actualiser » : refusé sans requête, et la session reste ouverte.
         let before = up.requests().len();
-        assert_eq!(open_with(&state, up.clone(), BASE.into(), creds("pw"), None).await, Err("paused".to_string()));
+        assert_eq!(open_with(&state, up.clone(), BASE.into(), creds("pw"), None, None).await, Err("paused".to_string()));
         assert_eq!(up.requests().len(), before);
         assert!(state.current().is_some());
         // Même avec d'autres identifiants : la pause est celle de l'appareil.
-        assert_eq!(open_with(&state, up.clone(), BASE.into(), creds("autre"), None).await, Err("paused".to_string()));
+        assert_eq!(open_with(&state, up.clone(), BASE.into(), creds("autre"), None, None).await, Err("paused".to_string()));
         tokio::time::advance(Duration::from_secs(30)).await;
-        assert!(open_with(&state, up.clone(), BASE.into(), creds("pw"), None).await.is_ok());
+        assert!(open_with(&state, up.clone(), BASE.into(), creds("pw"), None, None).await.is_ok());
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_watch_uses_the_client_of_the_open_session() {
         let state = Arc::new(NvrState::default());
         let http = Arc::new(recorder());
-        open_with(&state, http.clone(), BASE.into(), creds("pw"), None).await.unwrap();
+        open_with(&state, http.clone(), BASE.into(), creds("pw"), None, None).await.unwrap();
         let s2 = state.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(3)).await;
@@ -552,7 +655,7 @@ mod tests {
         let nvr = Arc::new(old_recorder());
         let camera = Arc::new(FakeHttp::new().on(Method::Get, "/ISAPI/Streaming/channels/101/picture", 200, vec![0xFF, 0xD8, 2]));
         let access: Arc<dyn CameraAccess> = Arc::new(site(camera.clone(), Default::default()));
-        open_with(&state, nvr.clone(), BASE.into(), creds("pw"), Some((account(), access))).await.unwrap();
+        open_with(&state, nvr.clone(), BASE.into(), creds("pw"), Some((account(), access)), None).await.unwrap();
         let sent = watch_for(&state, 400).await;
         // Image de l'enregistreur (0) pour le canal 1, de la caméra (1) pour le canal 2.
         assert!(sent.contains(&"raw [0, 0, 0, 1, 0]".to_string()), "{sent:?}");
@@ -567,7 +670,7 @@ mod tests {
     async fn a_recorder_typed_without_account_never_falls_back() {
         let state = Arc::new(NvrState::default());
         let nvr = Arc::new(old_recorder());
-        open_with(&state, nvr.clone(), BASE.into(), creds("pw"), None).await.unwrap();
+        open_with(&state, nvr.clone(), BASE.into(), creds("pw"), None, None).await.unwrap();
         assert!(state.current().unwrap().fallback.is_none());
         let sent = watch_for(&state, 400).await;
         assert!(!sent.iter().any(|m| m.starts_with("raw [0, 0, 0, 2")), "{sent:?}");
@@ -581,7 +684,7 @@ mod tests {
         let camera = Arc::new(FakeHttp::new().on(Method::Get, "/", 401, ""));
         let denials: Arc<Mutex<DenialLog>> = Default::default();
         let access: Arc<dyn CameraAccess> = Arc::new(site(camera.clone(), denials.clone()));
-        open_with(&state, Arc::new(old_recorder()), BASE.into(), creds("pw"), Some((account(), access.clone()))).await.unwrap();
+        open_with(&state, Arc::new(old_recorder()), BASE.into(), creds("pw"), Some((account(), access.clone())), None).await.unwrap();
         let sent = watch_for(&state, 900).await;
         assert!(sent.contains(&r#"{"channel":2,"error":"camera_refused"}"#.to_string()), "{sent:?}");
         assert_eq!(camera.requests().len(), 1);
@@ -589,7 +692,7 @@ mod tests {
         assert_eq!(camera.requests().len(), 1);
         // Nouvelle ouverture : un essai de plus, le dernier que l'anti-verrouillage partagé permet.
         for _ in 0..3 {
-            open_with(&state, Arc::new(old_recorder()), BASE.into(), creds("pw"), Some((account(), access.clone()))).await.unwrap();
+            open_with(&state, Arc::new(old_recorder()), BASE.into(), creds("pw"), Some((account(), access.clone())), None).await.unwrap();
             let _ = watch_for(&state, 900).await;
         }
         assert_eq!(camera.requests().len(), 2);
@@ -616,5 +719,72 @@ mod tests {
         a.denied(ip);
         assert!(!a.may_try(ip));
         assert!(a.may_try("192.0.2.103".parse().unwrap()));
+    }
+
+    /// Un Dahua de 2 canaux : 404 sur tout ce qui n'est pas à lui.
+    fn dahua() -> FakeHttp {
+        FakeHttp::new()
+            .on(Method::Get, "/cgi-bin/magicBox.cgi?action=getSystemInfo", 200, "deviceType=DHI-NVR4216\r\n")
+            .on(Method::Get, "/cgi-bin/magicBox.cgi?action=getSoftwareVersion", 200, "version=4.0\r\n")
+            .on(Method::Get, "/cgi-bin/configManager.cgi", 200, "table.ChannelTitle[0].Name=A\r\ntable.ChannelTitle[1].Name=B\r\n")
+            .on(Method::Get, "/cgi-bin/snapshot.cgi?channel=1", 200, vec![0xFF, 0xD8, 9])
+            .on(Method::Get, "/", 404, "")
+            .on(Method::Post, "/", 404, "")
+    }
+
+    #[tokio::test]
+    async fn another_brand_opens_without_camera_fallback() {
+        let state = NvrState::default();
+        let access: Arc<dyn CameraAccess> = Arc::new(site(Arc::new(FakeHttp::new()), Default::default()));
+        let listing = open_with(&state, Arc::new(dahua()), BASE.into(), creds("pw"), Some((account(), access)), None).await.unwrap();
+        assert_eq!(listing.brand, Brand::Dahua);
+        let session = state.current().unwrap();
+        assert!(session.fallback.is_none());
+        assert_eq!(session.device.brand(), Brand::Dahua);
+        let json = serde_json::to_value(&listing).unwrap();
+        assert_eq!(json["brand"], "dahua");
+    }
+
+    #[tokio::test]
+    async fn the_known_brand_is_asked_first() {
+        let state = NvrState::default();
+        let http = Arc::new(dahua());
+        open_with(&state, http.clone(), BASE.into(), creds("pw"), None, Some(Brand::Dahua)).await.unwrap();
+        assert!(http.requests().iter().all(|r| r.url.contains("/cgi-bin/")));
+    }
+
+    #[tokio::test]
+    async fn test_gives_brand_identity_and_one_image_in_a_few_requests() {
+        let state = NvrState::default();
+        let http = Arc::new(dahua());
+        let t = test_with(&state, http.clone(), BASE.into(), creds("pw"), None).await.unwrap();
+        assert_eq!((t.brand, t.info.model.as_deref(), t.channels), (Brand::Dahua, Some("DHI-NVR4216"), 2));
+        assert_eq!(t.image.as_deref(), Some("/9gJ"));
+        assert_eq!(t.image_error, None);
+        // Sonde Hikvision, trois requêtes d'identité et de canaux, une image.
+        assert_eq!(http.requests().len(), 5);
+        assert_eq!(http.requests().iter().filter(|r| r.url.contains("snapshot")).count(), 1);
+        // Rien d'ouvert pour autant.
+        assert!(state.current().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_test_without_image_still_gives_the_identity() {
+        let state = NvrState::default();
+        let http = Arc::new(FakeHttp::new().on(Method::Get, "/ISAPI/System/deviceInfo", 200, INFO).on(Method::Get, "/ISAPI/ContentMgmt/InputProxy/channels/status", 404, "")
+            .on(Method::Get, "/ISAPI/ContentMgmt/InputProxy/channels", 200, CHANNELS).on(Method::Get, "/ISAPI/", 404, ""));
+        let t = test_with(&state, http.clone(), BASE.into(), creds("pw"), None).await.unwrap();
+        assert_eq!((t.brand, t.image, t.image_error.as_deref()), (Brand::Hikvision, None, Some("no_picture")));
+        assert_eq!(http.requests().iter().filter(|r| r.url.ends_with("/picture")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_and_open_share_the_refusal_count() {
+        let state = NvrState::default();
+        let refused = Arc::new(FakeHttp::new().on(Method::Get, "/", 401, "").on(Method::Post, "/", 401, ""));
+        assert_eq!(test_with(&state, refused.clone(), BASE.into(), creds("bad"), None).await, Err("auth_failed".to_string()));
+        assert_eq!(open_with(&state, refused.clone(), BASE.into(), creds("bad"), None, None).await, Err("auth_failed".to_string()));
+        assert_eq!(test_with(&state, refused.clone(), BASE.into(), creds("bad"), None).await, Err("auth_locked".to_string()));
+        assert_eq!(refused.requests().len(), 2);
     }
 }

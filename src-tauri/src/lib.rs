@@ -8,7 +8,7 @@ use commands::accounts::{
 };
 use commands::configure::{PreviewStore, TempIpJournal, cmd_apply_action, cmd_batch_apply, cmd_batch_preview};
 use commands::report::{cmd_save_report, cmd_save_xlsx};
-use commands::nvr::{NvrState, cmd_nvr_close, cmd_nvr_open, cmd_nvr_stop, cmd_nvr_watch};
+use commands::nvr::{NvrState, cmd_nvr_close, cmd_nvr_open, cmd_nvr_stop, cmd_nvr_test, cmd_nvr_watch};
 use commands::login_test::{LoginTestState, cmd_login_test, cmd_login_test_cancel};
 use commands::site_survey::{SiteSurveyState, cmd_site_survey, cmd_site_survey_cancel};
 use commands::ops::{OpsStore, cmd_ops_close, cmd_ops_creds_step, cmd_ops_preview, cmd_ops_step};
@@ -141,6 +141,7 @@ pub fn run() {
             cmd_recorder_password,
             cmd_account_add_recorder,
             cmd_nvr_open,
+            cmd_nvr_test,
             cmd_nvr_watch,
             cmd_nvr_stop,
             cmd_nvr_close,

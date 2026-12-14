@@ -1,4 +1,4 @@
-//! Mosaïque d'un enregistreur Hikvision (NVR/DVR) par ISAPI, en images
+//! Mosaïque d'un enregistreur (NVR/DVR), Hikvision par ISAPI, en images
 //! fixes : de quoi cadrer les caméras d'un site dont l'enregistreur est trop
 //! vieux pour sa propre page web. Lecture seule stricte : uniquement des
 //! `GET`, jamais un réglage.
@@ -30,6 +30,13 @@
 //! ne sait pas en tirer une image fixe. Repli (`Fallback`) : l'image prise sur
 //! la caméra elle-même, adresse lue dans `InputProxy/channels`, avec les
 //! identifiants du compte, sous les protections des commandes caméra.
+//!
+//! Autres marques (`dahua.rs`, `uniview.rs`, `onvif.rs`), NON ESSAYÉES sur
+//! du vrai matériel, d'après leur documentation : même boucle, mêmes
+//! protections (`Device` ne change que les chemins). La marque se détecte à
+//! l'ouverture (`open`), une requête par marque, et s'arrête au premier
+//! refus. Pas de repli sur les caméras hors Hikvision. ONVIF lit en `POST`
+//! (enveloppes SOAP `Get…`), seule exception aux `GET`.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -39,11 +46,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::transport::{CameraHttp, Credentials, HttpRequest, Method, NetError};
+
+mod dahua;
+mod onvif;
+mod uniview;
 
 /// Mosaïque : une image toutes les 1,25 s, quel que soit le nombre de
 /// canaux ; un tour de 16 canaux prend 20 s, un tour de 4 canaux 5 s.
@@ -179,8 +190,27 @@ pub enum NvrError {
     /// essai sur elle avant une nouvelle ouverture.
     #[error("refus de la caméra")]
     CameraRefused,
+    /// La requête a servi à préparer l'image (ONVIF : son URI), qui viendra
+    /// au tour suivant. Ni un échec, ni une image.
+    #[error("image en préparation")]
+    Pending,
     #[error(transparent)]
     Net(#[from] NetError),
+}
+
+/// Langage d'un enregistreur, détecté à l'ouverture et rangé avec lui
+/// (`recorders.rs`). Seul Hikvision a été relevé sur du vrai matériel.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Brand {
+    /// ISAPI.
+    Hikvision,
+    /// CGI HTTP (`/cgi-bin/…`).
+    Dahua,
+    /// LAPI (`/LAPI/V1.0/…`).
+    Uniview,
+    /// Toute autre marque, par ONVIF.
+    Onvif,
 }
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -210,6 +240,7 @@ pub struct RecorderInfo {
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct Listing {
     pub info: RecorderInfo,
+    pub brand: Brand,
     pub channels: Vec<Channel>,
     /// Caméra de chaque canal IP, quand l'enregistreur la donne : pour le
     /// repli (`Fallback`), jamais envoyé au front.
@@ -289,8 +320,16 @@ fn blocks<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
 /// `GET` sous le disjoncteur et le portillon. Disjoncteur ouvert : rien ne
 /// part. Un échec réseau compte pour le disjoncteur, toute réponse le remet
 /// à zéro. Un 401 (ou le refus du client réel) compte un échec au portillon
-/// et arrête l'appelant ; toute autre réponse remet son compte à zéro.
+/// et arrête l'appelant. Seule une réponse qui prouve les identifiants
+/// (identité reconnue, image) remet le portillon à zéro, chez l'appelant :
+/// un 404 ou une page d'accueil sans authentification n'en prouvent rien, et
+/// la détection de marque en reçoit avant d'essayer la bonne.
 async fn get(http: &dyn CameraHttp, url: String, creds: &Credentials, guards: &Guards) -> Result<(u16, Vec<u8>), NvrError> {
+    send(http, HttpRequest { method: Method::Get, url, body: None, content_type: None }, creds, guards).await
+}
+
+/// `get` pour une requête quelconque (ONVIF : un `POST` qui ne fait que lire).
+async fn send(http: &dyn CameraHttp, req: HttpRequest, creds: &Credentials, guards: &Guards) -> Result<(u16, Vec<u8>), NvrError> {
     let (gate, breaker) = (&guards.gate, &guards.breaker);
     if let Some(left) = breaker.paused_for() {
         return Err(NvrError::Paused(left));
@@ -298,7 +337,6 @@ async fn get(http: &dyn CameraHttp, url: String, creds: &Credentials, guards: &G
     if !gate.allowed() {
         return Err(NvrError::Locked);
     }
-    let req = HttpRequest { method: Method::Get, url, body: None, content_type: None };
     let resp = match tokio::time::timeout(REQUEST_TIMEOUT, http.send(req, Some(creds))).await {
         Err(_) => {
             breaker.failed();
@@ -320,7 +358,6 @@ async fn get(http: &dyn CameraHttp, url: String, creds: &Credentials, guards: &G
         gate.failed();
         return Err(NvrError::Auth);
     }
-    gate.succeeded();
     Ok((resp.status, resp.body))
 }
 
@@ -346,6 +383,7 @@ pub async fn list(http: &dyn CameraHttp, base: &str, creds: &Credentials, gate: 
     if status != 200 || !xml.contains("<DeviceInfo") {
         return Err(NvrError::NotARecorder);
     }
+    gate.gate.succeeded();
     let info = RecorderInfo { name: tag(&xml, "deviceName"), model: tag(&xml, "model"), firmware: tag(&xml, "firmwareVersion") };
 
     let mut channels = Vec::new();
@@ -382,7 +420,7 @@ pub async fn list(http: &dyn CameraHttp, base: &str, creds: &Credentials, gate: 
             }
         }
     }
-    Ok(Listing { info, channels, cameras })
+    Ok(Listing { info, brand: Brand::Hikvision, channels, cameras })
 }
 
 /// Chemin ISAPI d'une image.
@@ -394,6 +432,8 @@ pub enum Via {
     Streaming,
     /// Repli : la caméra du canal elle-même (`Fallback`), dans son langage.
     Camera(Api),
+    /// Dahua, Uniview, ONVIF : la seule voie d'image de la marque.
+    Native,
 }
 
 impl Source {
@@ -415,8 +455,8 @@ pub struct Source {
 fn picture_url(base: &str, channel: u32, source: Source) -> String {
     let path = match source.via {
         Via::Proxy => "/ISAPI/ContentMgmt/StreamingProxy/channels",
-        // Une source caméra ne passe pas par ici (`camera_url`).
-        Via::Streaming | Via::Camera(_) => "/ISAPI/Streaming/channels",
+        // Une source caméra ou d'une autre marque ne passe pas par ici.
+        Via::Streaming | Via::Camera(_) | Via::Native => "/ISAPI/Streaming/channels",
     };
     let stream = if source.sub { 2 } else { 1 };
     url(base, &format!("{path}/{channel}0{stream}/picture"))
@@ -455,7 +495,108 @@ fn jpeg_of(status: u16, body: Vec<u8>) -> Result<Bytes, NvrError> {
 /// Image fixe d'un canal par UNE requête sur `source`.
 pub async fn picture(http: &dyn CameraHttp, base: &str, creds: &Credentials, guards: &Guards, channel: u32, source: Source) -> Result<Bytes, NvrError> {
     let (status, body) = get(http, picture_url(base, channel, source), creds, guards).await?;
-    jpeg_of(status, body)
+    proven(guards, jpeg_of(status, body))
+}
+
+/// Une image prouve les identifiants : le portillon repart de zéro.
+fn proven(guards: &Guards, r: Result<Bytes, NvrError>) -> Result<Bytes, NvrError> {
+    if r.is_ok() {
+        guards.gate.succeeded();
+    }
+    r
+}
+
+/// Un enregistreur ouvert, dans son langage : de quoi tirer ses images.
+pub enum Device {
+    Hikvision,
+    Dahua,
+    Uniview,
+    Onvif(onvif::Link),
+}
+
+impl Device {
+    pub fn brand(&self) -> Brand {
+        match self {
+            Device::Hikvision => Brand::Hikvision,
+            Device::Dahua => Brand::Dahua,
+            Device::Uniview => Brand::Uniview,
+            Device::Onvif(_) => Brand::Onvif,
+        }
+    }
+
+    /// Sources d'un canal, essayées tour à tour. Dahua : une seule
+    /// (`snapshot.cgi` ne choisit pas le flux) ; Uniview, ONVIF : flux
+    /// principal, puis secondaire.
+    fn rotation(&self, kind: ChannelKind) -> Vec<Source> {
+        match self {
+            Device::Hikvision => rotation(kind),
+            Device::Dahua => vec![Source { via: Via::Native, sub: false }],
+            Device::Uniview | Device::Onvif(_) => [false, true].map(|sub| Source { via: Via::Native, sub }).to_vec(),
+        }
+    }
+
+    /// Image fixe d'un canal par UNE requête sur `source` (ONVIF : `Pending`
+    /// quand cette requête a servi à demander l'URI d'image).
+    async fn picture(&self, http: &dyn CameraHttp, base: &str, creds: &Credentials, guards: &Guards, channel: u32, source: Source) -> Result<Bytes, NvrError> {
+        let path = match self {
+            Device::Hikvision => return picture(http, base, creds, guards, channel, source).await,
+            Device::Onvif(link) => return proven(guards, onvif::picture(link, http, base, creds, guards, channel, source.sub).await),
+            Device::Dahua => dahua::picture_path(channel),
+            Device::Uniview => uniview::picture_path(channel, source.sub),
+        };
+        let (status, body) = get(http, url(base, &path), creds, guards).await?;
+        proven(guards, jpeg_of(status, body))
+    }
+
+    /// Une image du premier canal qui n'est pas hors ligne, par sa première
+    /// source (deux requêtes au plus : ONVIF demande d'abord son URI). Pour
+    /// « Tester » : identité et une image, rien de plus.
+    pub async fn first_picture(&self, http: &dyn CameraHttp, base: &str, creds: &Credentials, guards: &Guards, channels: &[Channel]) -> Result<Bytes, NvrError> {
+        let ch = channels.iter().find(|c| c.online != Some(false)).ok_or(NvrError::NoPicture)?;
+        let source = self.rotation(ch.kind)[0];
+        match self.picture(http, base, creds, guards, ch.id, source).await {
+            Err(NvrError::Pending) => self.picture(http, base, creds, guards, ch.id, source).await,
+            r => r,
+        }
+    }
+}
+
+/// Un enregistreur ouvert : ce que l'écran en voit, et de quoi le suivre.
+pub struct Opened {
+    pub listing: Listing,
+    pub device: Device,
+}
+
+/// Ordre d'essai : la marque rangée d'abord, puis Hikvision, Dahua, Uniview,
+/// ONVIF en dernier recours.
+fn detection_order(known: Option<Brand>) -> Vec<Brand> {
+    let all = [Brand::Hikvision, Brand::Dahua, Brand::Uniview, Brand::Onvif];
+    known.into_iter().chain(all.into_iter().filter(|b| Some(*b) != known)).collect()
+}
+
+/// Ouvre l'enregistreur : marque (détectée, ou `known` rangée avec lui
+/// essayée d'abord), identité et canaux, requêtes une à une. Une marque
+/// coûte sa première requête, qui dit si c'est elle (404, autre réponse :
+/// la suivante). Un refus, une pause, un silence arrêtent TOUT : jamais le
+/// même mot de passe essayé sur une autre marque après un refus. Un 403
+/// (compte sans droit) l'emporte sur « pas reconnu ».
+pub async fn open(http: &dyn CameraHttp, base: &str, creds: &Credentials, guards: &Guards, known: Option<Brand>) -> Result<Opened, NvrError> {
+    let mut forbidden = false;
+    for brand in detection_order(known) {
+        let r = match brand {
+            Brand::Hikvision => list(http, base, creds, guards).await.map(|l| (l, Device::Hikvision)),
+            Brand::Dahua => dahua::list(http, base, creds, guards).await.map(|l| (l, Device::Dahua)),
+            Brand::Uniview => uniview::list(http, base, creds, guards).await.map(|l| (l, Device::Uniview)),
+            Brand::Onvif => onvif::list(http, base, creds, guards).await.map(|(l, link)| (l, Device::Onvif(link))),
+        };
+        match r {
+            Ok((listing, device)) => return Ok(Opened { listing, device }),
+            Err(NvrError::NotARecorder) => {}
+            Err(NvrError::Net(NetError::Status(403))) => forbidden = true,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(if forbidden { NetError::Status(403).into() } else { NvrError::NotARecorder })
 }
 
 /// Une caméra hors d'atteinte (garde, réseau, pas d'image) attend une
@@ -582,7 +723,7 @@ async fn camera_picture(fallback: Arc<Fallback>, cam: CameraAddr, api: Api, http
         Err(NvrError::CameraRefused)
     } else {
         match get(http.as_ref(), camera_url(&cam, api), &fallback.creds, &guards).await {
-            Ok((status, body)) => jpeg_of(status, body),
+            Ok((status, body)) => proven(&guards, jpeg_of(status, body)),
             Err(NvrError::Auth) => {
                 fallback.access.denied(cam.ip);
                 Err(NvrError::CameraRefused)
@@ -635,6 +776,8 @@ pub struct Target<'a> {
     pub sources: &'a Mutex<HashMap<u32, Source>>,
     /// Repli sur les caméras : `None` pour un enregistreur saisi sans compte.
     pub fallback: Option<&'a Arc<Fallback>>,
+    /// Sa marque, et ce qu'elle a appris à l'ouverture.
+    pub device: &'a Device,
 }
 
 /// Image demandée à une caméra : place du canal dans le suivi, source,
@@ -745,7 +888,7 @@ pub async fn watch(
         }
         let (None, Some(i)) = (paused, next) else { continue };
         let ch = list[i];
-        let recorder = rotation(ch.kind);
+        let recorder = target.device.rotation(ch.kind);
         let apis = target.fallback.map_or_else(Vec::new, |fb| fb.apis(ch.id));
         let known = target.sources.lock().unwrap_or_else(|e| e.into_inner()).get(&ch.id).copied();
         let by_camera = known.is_some_and(|s| s.is_camera());
@@ -792,7 +935,7 @@ pub async fn watch(
         let r = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
-            r = picture(target.http, target.base, target.creds, target.guards, ch.id, source) => r,
+            r = target.device.picture(target.http, target.base, target.creds, target.guards, ch.id, source) => r,
         };
         match r {
             Ok(jpeg) => {
@@ -806,6 +949,8 @@ pub async fn watch(
             Err(e @ (NvrError::Auth | NvrError::Locked)) => return Err(e),
             // Disjoncteur ouvert entre-temps : le canal garde son tour.
             Err(NvrError::Paused(_)) => {}
+            // Requête préparatoire (URI d'image ONVIF) : l'image au créneau suivant.
+            Err(NvrError::Pending) => due[i] = started + gap,
             Err(NvrError::Net(_)) => due[i] = started + period,
             Err(error) => {
                 cursor[i] = Some(k + 1);
@@ -1099,7 +1244,8 @@ mod tests {
     #[async_trait]
     impl CameraHttp for Recorder {
         async fn send(&self, req: HttpRequest, creds: Option<&Credentials>) -> Result<HttpResponse, NetError> {
-            assert_eq!(req.method, Method::Get);
+            // Lecture seule : des `GET`, sauf les actions SOAP d'ONVIF (`Get…` en `POST`).
+            assert!(req.method == Method::Get || req.url.contains("/onvif/"), "{req:?}");
             let t = Instant::now();
             self.urls.lock().unwrap().push((t, req.url.clone()));
             self.logins.lock().unwrap().push(creds.map(|c| c.login.clone()));
@@ -1145,8 +1291,23 @@ mod tests {
         focus: Option<u32>,
         secs: u64,
     ) -> (Result<(), NvrError>, Vec<(Instant, Event)>) {
+        run_device(http, &Device::Hikvision, g, fallback, sources, channels, focus, secs).await
+    }
+
+    /// `run_sources` pour un enregistreur d'une marque donnée.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_device(
+        http: &dyn CameraHttp,
+        device: &Device,
+        g: &Guards,
+        fallback: Option<&Arc<Fallback>>,
+        sources: &Mutex<HashMap<u32, Source>>,
+        channels: &[Channel],
+        focus: Option<u32>,
+        secs: u64,
+    ) -> (Result<(), NvrError>, Vec<(Instant, Event)>) {
         let creds = creds();
-        let target = Target { http, base: BASE, creds: &creds, guards: g, sources, fallback };
+        let target = Target { http, base: BASE, creds: &creds, guards: g, sources, fallback, device };
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
         tokio::spawn(async move {
@@ -1670,5 +1831,187 @@ mod tests {
         assert_eq!(urls[1], "http://192.0.2.102:8080/axis-cgi/jpg/image.cgi");
         assert!(urls[2..].iter().all(|u| u.ends_with("/axis-cgi/jpg/image.cgi")), "{urls:?}");
         assert!(frames(&events, 2, true) > 10);
+    }
+
+    // ---- Marques : détection et mosaïque ---------------------------------
+
+    const DAHUA_SYSTEM: &str = "deviceType=DHI-NVR4216-4KS2\r\nserialNumber=FAKE1\r\n";
+    const DAHUA_TITLES: &str = "table.ChannelTitle[0].Name=A\r\ntable.ChannelTitle[1].Name=B\r\n";
+    const UNIVIEW_INFO: &str = r#"{"Response":{"ResponseCode":0,"Data":{"DeviceName":"N","DeviceModel":"NVR302-16S","FirmwareVersion":"B1","DeviceType":1}}}"#;
+    const UNIVIEW_CHANNELS: &str = r#"{"Response":{"ResponseCode":0,"Data":{"Nums":1,"DetailInfos":[{"ID":1,"Name":"A","Status":1}]}}}"#;
+
+    /// Un Dahua : 404 sur tout ce qui n'est pas à lui (identifiants acceptés).
+    fn dahua() -> FakeHttp {
+        FakeHttp::new()
+            .on(Method::Get, "/cgi-bin/magicBox.cgi?action=getSystemInfo", 200, DAHUA_SYSTEM)
+            .on(Method::Get, "/cgi-bin/magicBox.cgi?action=getSoftwareVersion", 200, "version=4.0\r\n")
+            .on(Method::Get, "/cgi-bin/configManager.cgi", 200, DAHUA_TITLES)
+            .on(Method::Get, "/cgi-bin/snapshot.cgi", 200, jpeg())
+            .on(Method::Get, "/", 404, "")
+            .on(Method::Post, "/", 404, "")
+    }
+
+    fn paths(http: &FakeHttp) -> Vec<String> {
+        http.requests().into_iter().map(|r| r.url.trim_start_matches(BASE).to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn detection_tries_hikvision_then_dahua_one_request_each() {
+        let http = dahua();
+        let o = open(&http, BASE, &creds(), &guards(), None).await.unwrap();
+        assert_eq!((o.listing.brand, o.device.brand()), (Brand::Dahua, Brand::Dahua));
+        assert_eq!(o.listing.channels.len(), 2);
+        assert_eq!(
+            paths(&http),
+            [
+                "/ISAPI/System/deviceInfo",
+                "/cgi-bin/magicBox.cgi?action=getSystemInfo",
+                "/cgi-bin/magicBox.cgi?action=getSoftwareVersion",
+                "/cgi-bin/configManager.cgi?action=getConfig&name=ChannelTitle",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_remembered_brand_is_asked_first_and_a_stale_one_falls_back() {
+        let http = dahua();
+        let o = open(&http, BASE, &creds(), &guards(), Some(Brand::Dahua)).await.unwrap();
+        assert_eq!(o.listing.brand, Brand::Dahua);
+        assert!(!paths(&http).iter().any(|p| p.starts_with("/ISAPI")));
+        assert_eq!(http.requests().len(), 3);
+        // Marque rangée périmée (appareil remplacé) : elle d'abord, puis l'ordre habituel sans elle.
+        let http = dahua();
+        let o = open(&http, BASE, &creds(), &guards(), Some(Brand::Uniview)).await.unwrap();
+        assert_eq!(o.listing.brand, Brand::Dahua);
+        assert_eq!(paths(&http)[..3], ["/LAPI/V1.0/System/DeviceInfo", "/ISAPI/System/deviceInfo", "/cgi-bin/magicBox.cgi?action=getSystemInfo"]);
+    }
+
+    #[tokio::test]
+    async fn uniview_then_onvif_come_last() {
+        let http = FakeHttp::new()
+            .on(Method::Get, "/LAPI/V1.0/System/DeviceInfo", 200, UNIVIEW_INFO)
+            .on(Method::Get, "/LAPI/V1.0/Channels/System/ChannelDetailInfos", 200, UNIVIEW_CHANNELS)
+            .on(Method::Get, "/", 404, "");
+        let o = open(&http, BASE, &creds(), &guards(), None).await.unwrap();
+        assert_eq!(o.listing.brand, Brand::Uniview);
+        assert_eq!(paths(&http).len(), 4);
+        // Rien de reconnu : une requête par marque, ONVIF compris, et rien d'autre.
+        let http = FakeHttp::new().on(Method::Get, "/", 404, "").on(Method::Post, "/", 404, "");
+        assert!(matches!(open(&http, BASE, &creds(), &guards(), None).await, Err(NvrError::NotARecorder)));
+        assert_eq!(
+            paths(&http),
+            ["/ISAPI/System/deviceInfo", "/cgi-bin/magicBox.cgi?action=getSystemInfo", "/LAPI/V1.0/System/DeviceInfo", "/onvif/device_service"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_during_detection_stops_before_the_next_brand() {
+        // Le premier essai refusé : rien d'autre.
+        let http = FakeHttp::new().on(Method::Get, "/", 401, "").on(Method::Post, "/", 401, "");
+        assert!(matches!(open(&http, BASE, &creds(), &guards(), None).await, Err(NvrError::Auth)));
+        assert_eq!(http.requests().len(), 1);
+        // Refus à la deuxième marque : pas de troisième.
+        let http = FakeHttp::new().on(Method::Get, "/ISAPI/", 404, "").on(Method::Get, "/", 401, "").on(Method::Post, "/", 401, "");
+        assert!(matches!(open(&http, BASE, &creds(), &guards(), None).await, Err(NvrError::Auth)));
+        assert_eq!(paths(&http), ["/ISAPI/System/deviceInfo", "/cgi-bin/magicBox.cgi?action=getSystemInfo"]);
+    }
+
+    #[tokio::test]
+    async fn refusals_add_up_across_detections_even_when_another_brand_answered_first() {
+        // Les sondes des autres marques (404) ne prouvent pas le mot de passe :
+        // elles ne remettent pas le compte des refus à zéro.
+        let g = guards();
+        let http = FakeHttp::new().on(Method::Get, "/ISAPI/", 404, "").on(Method::Get, "/", 401, "");
+        assert!(matches!(open(&http, BASE, &creds(), &g, None).await, Err(NvrError::Auth)));
+        assert!(matches!(open(&http, BASE, &creds(), &g, None).await, Err(NvrError::Auth)));
+        assert!(matches!(open(&http, BASE, &creds(), &g, None).await, Err(NvrError::Locked)));
+        assert_eq!(http.requests().iter().filter(|r| r.url.contains("/cgi-bin/")).count(), MAX_AUTH_FAILURES as usize);
+        // Une page quelconque (200 sans authentification) ne les remet pas à zéro non plus.
+        let g = guards();
+        let http = FakeHttp::new().on(Method::Get, "/ISAPI/", 200, "<html>accueil</html>").on(Method::Get, "/", 401, "");
+        let _ = open(&http, BASE, &creds(), &g, None).await;
+        let _ = open(&http, BASE, &creds(), &g, None).await;
+        assert!(matches!(open(&http, BASE, &creds(), &g, None).await, Err(NvrError::Locked)));
+    }
+
+    #[tokio::test]
+    async fn forbidden_wins_over_not_recognised_and_a_silent_recorder_stops_detection() {
+        let http = FakeHttp::new().on(Method::Get, "/ISAPI/", 403, "").on(Method::Get, "/", 404, "").on(Method::Post, "/", 404, "");
+        assert!(matches!(open(&http, BASE, &creds(), &guards(), None).await, Err(NvrError::Net(NetError::Status(403)))));
+        assert_eq!(http.requests().len(), 4);
+        let http = FakeHttp::new();
+        assert!(matches!(open(&http, BASE, &creds(), &guards(), None).await, Err(NvrError::Net(_))));
+        assert_eq!(http.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn hikvision_keeps_its_listing_and_cameras() {
+        let http = FakeHttp::new()
+            .on(Method::Get, "/ISAPI/System/deviceInfo", 200, DEVICE_INFO)
+            .on(Method::Get, "/ISAPI/ContentMgmt/InputProxy/channels/status", 200, STATUS)
+            .on(Method::Get, "/ISAPI/ContentMgmt/InputProxy/channels", 200, CHANNELS)
+            .on(Method::Get, "/ISAPI/System/Video/inputs/channels", 403, "");
+        let o = open(&http, BASE, &creds(), &guards(), None).await.unwrap();
+        assert_eq!(o.device.brand(), Brand::Hikvision);
+        assert_eq!(o.listing.cameras.len(), 1);
+        assert_eq!(http.requests().len(), 4);
+    }
+
+    /// Mosaïque d'une marque : mêmes cadences que Hikvision, une requête à la fois.
+    async fn mosaic_of(device: Device, http: Arc<Recorder>) -> Vec<(Instant, String)> {
+        let channels: Vec<Channel> = (1..=16).map(|i| ip(i, Some(true))).collect();
+        let (r, events) = run_device(http.as_ref(), &device, &guards(), None, &Mutex::new(HashMap::new()), &channels, None, 59).await;
+        assert!(r.is_ok());
+        assert_eq!(http.max.load(Ordering::SeqCst), 1);
+        let all: Vec<Instant> = http.all().iter().map(|(t, _)| *t).collect();
+        assert!(gaps(&all).iter().all(|g| *g >= MOSAIC_GAP), "{:?}", gaps(&all));
+        assert!(all.len() <= 48, "{}", all.len());
+        assert!(events.iter().any(|(_, e)| matches!(e, Event::Frame { direct: false, .. })));
+        http.all()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dahua_mosaic_has_the_same_pace_one_snapshot_url_per_channel() {
+        let urls = mosaic_of(Device::Dahua, Recorder::images(Duration::from_millis(300))).await;
+        assert_eq!(urls.len(), 48);
+        assert_eq!(urls[0].1, "http://192.0.2.40/cgi-bin/snapshot.cgi?channel=1");
+        assert_eq!(urls[15].1, "http://192.0.2.40/cgi-bin/snapshot.cgi?channel=16");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_uniview_mosaic_tries_the_sub_stream_after_the_main_one() {
+        let http = Recorder::new(Duration::from_millis(100), |u, _| {
+            if u.contains("/Channels/2/Media/Video/Streams/0/") { Ok((500, vec![])) } else { Ok((200, jpeg())) }
+        });
+        mosaic_of(Device::Uniview, http.clone()).await;
+        // Le flux secondaire une minute après l'échec du principal, puis gardé.
+        let (_, events) = run_device(http.as_ref(), &Device::Uniview, &guards(), None, &Mutex::new(HashMap::new()), &[ip(1, Some(true)), ip(2, Some(true))], None, 200).await;
+        let ch2: Vec<String> = http.all().into_iter().filter(|(_, u)| u.contains("/Channels/2/")).map(|(_, u)| u.trim_start_matches(BASE).to_string()).collect();
+        assert_eq!(ch2[1..3], ["/LAPI/V1.0/Channels/2/Media/Video/Streams/0/Snapshot", "/LAPI/V1.0/Channels/2/Media/Video/Streams/1/Snapshot"]);
+        assert!(ch2[3..].iter().all(|u| u.contains("/Streams/1/")), "{ch2:?}");
+        assert!(events.iter().any(|(_, e)| matches!(e, Event::Frame { channel: 2, .. })));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_onvif_mosaic_asks_each_uri_in_its_own_slot_then_keeps_the_pace() {
+        let uri = r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><MediaUri><Uri>http://192.0.2.40/snap</Uri></MediaUri></s:Body></s:Envelope>"#;
+        let http = Recorder::new(Duration::from_millis(100), move |u, _| {
+            if u.contains("/onvif/") { Ok((200, uri.as_bytes().to_vec())) } else { Ok((200, jpeg())) }
+        });
+        let all = mosaic_of(Device::Onvif(onvif::Link::for_test(16)), http.clone()).await;
+        // Une URI par canal, une fois, chacune dans un créneau de la mosaïque.
+        assert_eq!(all.iter().filter(|(_, u)| u.contains("/onvif/")).count(), 16);
+        assert!(all.iter().skip(32).all(|(_, u)| u == "http://192.0.2.40/snap"));
+        assert!(all.len() >= 40, "{}", all.len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dahua_channel_without_image_is_retried_once_a_minute() {
+        let http = Recorder::new(Duration::from_millis(100), |u, _| if u.ends_with("channel=2") { Ok((400, vec![])) } else { Ok((200, jpeg())) });
+        let (_, events) = run_device(http.as_ref(), &Device::Dahua, &guards(), None, &Mutex::new(HashMap::new()), &[ip(1, Some(true)), ip(2, Some(true))], None, 200).await;
+        let t = http.times("channel=2");
+        assert_eq!(t.len(), 4, "{t:?}");
+        assert!(gaps(&t).iter().all(|g| *g >= NO_PICTURE_RETRY), "{:?}", gaps(&t));
+        assert!(events.iter().any(|(_, e)| matches!(e, Event::Failed { channel: 2, error: NvrError::NoPicture })));
     }
 }

@@ -27,6 +27,8 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10"
+# ONVIF : `PasswordDigest` du WS-UsernameToken (SHA-1 imposé par la norme).
+sha1 = "0.10"
 socket2 = { version = "0.6.5", features = ["all"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
