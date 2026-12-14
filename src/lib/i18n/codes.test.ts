@@ -53,6 +53,7 @@ const front = [...readFileSync(new URL('src/lib/api/configure.ts', root), 'utf8'
 
 const shown: Record<string, string[]> = {
   accounts: codesIn(accounts),
+  nvr: codesIn(rust('src-tauri/src/commands/nvr.rs')),
   network: codesIn(
     rust('src-tauri/src/commands/discovery.rs') + rust('src-tauri/src/commands/app.rs') + rust('src-tauri/src/commands/join.rs') +
       rust('crates/lenscout-core/src/presence.rs'),
@@ -119,6 +120,7 @@ describe('codes d’erreur Rust ↔ clés i18n', () => {
     expect(batchCodes).toContain('ip_in_use');
     expect(conflictCodes).toContain('outside_account');
     expect(shown.free).toContain('ping_unavailable');
+    expect(shown.nvr).toContain('auth_locked');
     expect(shown.free).toContain('not_on_account_network');
     expect(shown.configure).toContain('file_unwritable');
     expect(actionKeys).toContain('elevation.refused');

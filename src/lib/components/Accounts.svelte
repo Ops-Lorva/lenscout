@@ -11,6 +11,11 @@
   import { accountList, refreshAccounts } from '#lib/stores/accounts.ts';
   import { clearStatusIf, openSite, page, status, type Status } from '#lib/stores/nav.ts';
   import ImportSheet from './ImportSheet.svelte';
+  import Recorders from './Recorders.svelte';
+
+  // Deux onglets : les comptes de caméras, et les enregistreurs (NVR).
+  let tab = $state<'accounts' | 'nvr'>('accounts');
+  let recorders = $state<ReturnType<typeof Recorders> | null>(null);
 
   // Liste partagée avec les sélecteurs des autres écrans.
   const accounts = $derived<AccountEntry[]>($accountList ?? []);
@@ -214,11 +219,24 @@
 
 <div class="tools bar">
   <span class="title">{$_('common.nav.accounts')}</span>
-  <button class="btn" onclick={doImport}>{$_('accounts.import')}</button>
-  <button class="btn" onclick={doExport} disabled={accounts.length === 0}>{$_('accounts.export')}</button>
-  <button class="btn def" onclick={() => open(null)}>{$_('accounts.add')}</button>
+  <div class="seg" role="radiogroup" aria-label={$_('common.nav.accounts')}>
+    <label><input type="radio" name="accounts-tab" value="accounts" bind:group={tab} /><span>{$_('nvr.tab.accounts')}</span></label>
+    <label><input type="radio" name="accounts-tab" value="nvr" bind:group={tab} /><span>{$_('nvr.tab.nvr')}</span></label>
+  </div>
+  {#if tab === 'accounts'}
+    <button class="btn" onclick={doImport}>{$_('accounts.import')}</button>
+    <button class="btn" onclick={doExport} disabled={accounts.length === 0}>{$_('accounts.export')}</button>
+    <button class="btn def" onclick={() => open(null)}>{$_('accounts.add')}</button>
+  {:else}
+    <button class="btn def" onclick={() => recorders?.open(null)}>{$_('nvr.add')}</button>
+  {/if}
 </div>
 
+{#if tab === 'nvr'}
+  <Recorders bind:this={recorders} />
+{/if}
+
+<div hidden={tab !== 'accounts'}>
 {#if error && editing === null}<p class="err">{$_(error)}</p>{/if}
 
 <div class="cols">
@@ -301,6 +319,8 @@
   {/if}
 </div>
 
+</div>
+
 {#if importing}
   <ImportSheet path={importing.path} plan={importing.plan} existing={accounts.map((a) => a.name)} onClose={() => (importing = null)} onDone={imported} />
 {/if}
@@ -319,6 +339,7 @@
   form { margin: 0; }
   /* Boutons groupés à côté du titre : ils ne suivent pas le bord de la fenêtre. */
   .tools .title { flex: none; margin-right: 6px; }
+  .tools .seg { margin-right: 6px; }
   /* Œil du mot de passe, dans le champ à droite. */
   .pw { position: relative; display: block; }
   .pw input { padding-right: 30px; }

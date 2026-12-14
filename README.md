@@ -89,10 +89,17 @@ French, English, and Spanish.
 - **Survey** the account's network on site (ping, ARP, NetBIOS and mDNS names): every
   device is kept with its type, vendor and name, counts as taken until forgotten, and
   above 80 % use LenScout suggests a wider mask. Export to CSV.
+- **NVR** tab: save Hikvision recorders (address, login, password — sealed like account
+  passwords).
 
 ### Framing
 - Connect to a camera with the chosen account and show its live stream, fluid enough to
   aim and focus the camera during the install. Multi-sensor views, zoom, and focus.
+- **NVR** tab: open a saved Hikvision recorder, or type its address and credentials, and
+  see every channel as on the recorder's own screen — name, online / offline, one still
+  image per channel every 5 s, and a click enlarges a channel at 2 images/s. Handy when
+  an old recorder's web page no longer opens in a browser. Read-only (ISAPI `GET` only),
+  two requests at a time at most, and stopped after one refused login.
 
 ### Time
 - Set the NTP server and time zone on one or several selected cameras.

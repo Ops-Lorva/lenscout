@@ -1,7 +1,7 @@
 import { get } from 'svelte/store';
 import { beforeEach, expect, test } from 'vitest';
 import {
-  clearStatusIf, framingRequest, initialPage, openFraming, openOperations, openSite, opsRequest, page, PAGES, siteRequest, status, suspendStep, type Status,
+  clearStatusIf, framingRequest, initialPage, nvrRequest, openFraming, openNvr, openOperations, openSite, opsRequest, page, PAGES, siteRequest, status, suspendStep, type Status,
 } from './nav';
 
 beforeEach(() => status.set(null));
@@ -65,4 +65,14 @@ test('« IP en lot » ouvre Opérations sur Renuméroter', () => {
   openOperations('renumber');
   expect(get(page)).toBe('operations');
   expect(get(opsRequest)).toBe('renumber');
+});
+
+test('« Voir » d’un NVR ouvre Cadrage sur son onglet NVR', () => {
+  page.set('accounts');
+  nvrRequest.set(null);
+  openNvr({ id: 'rec-1' });
+  expect(get(page)).toBe('framing');
+  expect(get(nvrRequest)).toEqual({ id: 'rec-1' });
+  openNvr({ address: '192.168.1.20' });
+  expect(get(nvrRequest)).toEqual({ address: '192.168.1.20' });
 });

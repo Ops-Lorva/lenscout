@@ -28,6 +28,18 @@ export function openFraming(ip: string, accountId: string): void {
   page.set('framing');
 }
 
+/**
+ * NVR à ouvrir dans l'onglet NVR du Cadrage : enregistré (`id`, « Voir »
+ * des Comptes) ou adresse à compléter (`address`, un NVR du relevé ou du
+ * scan). Le Cadrage la reprend puis la vide.
+ */
+export const nvrRequest = writable<{ id: string } | { address: string } | null>(null);
+
+export function openNvr(req: { id: string } | { address: string }): void {
+  nvrRequest.set(req);
+  page.set('framing');
+}
+
 /** Compte à afficher dans Site (« Voir le site » de la fiche) ; Site le reprend puis la vide. */
 export const siteRequest = writable<string | null>(null);
 

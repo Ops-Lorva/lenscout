@@ -191,6 +191,8 @@ mod tests {
         assert_eq!(guess_kind(&seen("DS-7608NI-K2")), DeviceKind::Nvr);
         assert_eq!(guess_kind(&seen("DS-2CD2043G2-I")), DeviceKind::Camera);
         assert_eq!(guess_kind(&seen("LTN8708K-P8")), DeviceKind::Nvr);
+        // Le vieil enregistreur 16 voies relevé sur un chantier (V3.4.3).
+        assert_eq!(guess_kind(&seen("DS-9616NI-ST")), DeviceKind::Nvr);
         assert!(is_nvr_model("ids-7204HQHI-M1/S") && is_nvr_model(" DS-9632NI-I16 ") && is_nvr_model("NVR-16"));
         assert!(!is_nvr_model("P3268-LVE") && !is_nvr_model(""));
         // Sans modèle : caméra.

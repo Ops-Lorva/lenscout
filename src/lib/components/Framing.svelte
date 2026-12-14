@@ -4,7 +4,8 @@
   import { _ } from 'svelte-i18n';
   import { errorKey } from '#lib/api/errors.ts';
   import { ackFrame, FramePresenter, identifyCamera, identityChanged, listViews, relaunchAfter, needsIdentify, noticeKey, startStream, stopStream, viewLabel, type View } from '#lib/api/stream.ts';
-  import { framingRequest, framingTarget, page, suspendStep } from '#lib/stores/nav.ts';
+  import { framingRequest, framingTarget, nvrRequest, page, suspendStep } from '#lib/stores/nav.ts';
+  import NvrView from './NvrView.svelte';
   import AccountPicker from './AccountPicker.svelte';
   import { joined, joinRequest, needsJoin } from '#lib/api/net.ts';
   import { accountList } from '#lib/stores/accounts.ts';
@@ -13,6 +14,16 @@
   import { cameraName } from '#lib/api/discovery.ts';
 
   let accountId = $state('');
+  // Deux onglets : une caméra, ou la mosaïque d'un enregistreur (NVR).
+  let tab = $state<'camera' | 'nvr'>('camera');
+  // Une caméra posée par Réseau, Site ou une IP saisie ramène sur l'onglet Caméra ;
+  // un NVR demandé (Comptes, relevé), sur l'onglet NVR.
+  $effect(() => {
+    if ($framingTarget || $framingRequest) untrack(() => (tab = 'camera'));
+  });
+  $effect(() => {
+    if ($nvrRequest) untrack(() => (tab = 'nvr'));
+  });
   let playing = $state(false);
   // Mis en pause à la main (le bouton de secours) : ni l'auto-démarrage ni la
   // relance automatique ne repartent tant que le technicien n'a pas relancé.
@@ -93,7 +104,7 @@
   // Le flux est-il encore voulu ? (caméra et compte là, onglet visible, ni
   // suspendu par l'onglet caché, ni mis en pause à la main.)
   function wantsStream(): boolean {
-    return !!cam && !!accountId && get(page) === 'framing' && !suspended && !paused;
+    return !!cam && !!accountId && get(page) === 'framing' && tab === 'camera' && !suspended && !paused;
   }
 
   function clearRelaunch() {
@@ -172,7 +183,7 @@
     untrack(() => {
       suspended = false;
       void stop();
-      if (!paused && !(cam && needsIdentify(cam))) void play();
+      if (!paused && tab === 'camera' && !(cam && needsIdentify(cam))) void play();
     });
   });
 
@@ -272,10 +283,10 @@
     if (playing) void play();
   }
 
-  // Onglet caché (il reste monté) : le flux est coupé, pas de bande
-  // passante dans le dos ; il reprend au retour sur l'onglet.
+  // Onglet caché (il reste monté), ou onglet NVR : le flux est coupé, pas
+  // de bande passante dans le dos ; il reprend au retour sur l'onglet.
   $effect(() => {
-    const visible = $page === 'framing';
+    const visible = $page === 'framing' && tab === 'camera';
     untrack(() => {
       const step = suspendStep(visible, playing, suspended);
       if (step === 'suspend') {
@@ -301,6 +312,11 @@
 
 <div class="fbar tools bar">
   <span class="title">{$_('common.nav.framing')}</span>
+  <div class="seg" role="radiogroup" aria-label={$_('common.nav.framing')}>
+    <label><input type="radio" name="framing-tab" value="camera" bind:group={tab} /><span>{$_('nvr.tab.camera')}</span></label>
+    <label><input type="radio" name="framing-tab" value="nvr" bind:group={tab} /><span>{$_('nvr.tab.nvr')}</span></label>
+  </div>
+  {#if tab === 'camera'}
   <form class="byip" onsubmit={(e) => { e.preventDefault(); void openTyped(); }}>
     <input type="text" bind:value={typedIp} placeholder="192.168.1.64" aria-label={$_('framing.ip')}
       inputmode="decimal" autocomplete="off" spellcheck="false" />
@@ -330,7 +346,11 @@
       <button class="btn" onclick={pause}>{$_('framing.pause')}</button>
     {/if}
   {/if}
+  {/if}
 </div>
+{#if tab === 'nvr'}
+  <NvrView active={$page === 'framing'} />
+{:else}
 {#if error}<p class="err">{$_(error)}{#if offSubnet && account}
   <button class="btn" onclick={joinAccount} disabled={joinAsked}>{$_('free.join', { values: { name: account.name } })}</button>{/if}</p>{/if}
 {#if cam && notice}<p class="err note">{$_(notice)}</p>{/if}
@@ -363,6 +383,7 @@
       <ImageSettings bind:this={panel} bind:drawing camera={cam} {accountId} view={chosenView} onRotated={rotated} />
     {/if}
   </div>
+{/if}
 {/if}
 
 <style>

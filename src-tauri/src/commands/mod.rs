@@ -6,6 +6,7 @@ pub mod free_ips;
 pub mod imaging;
 pub mod join;
 pub mod login_test;
+pub mod nvr;
 pub mod ops;
 pub mod report;
 pub mod site_survey;

@@ -1,0 +1,62 @@
+{
+  "tab": {
+    "accounts": "Comptes",
+    "nvr": "NVR",
+    "camera": "Caméra"
+  },
+  "add": "Ajouter",
+  "edit": "Modifier",
+  "remove": "Supprimer",
+  "confirmRemove": "Confirmer",
+  "save": "Enregistrer",
+  "cancel": "Annuler",
+  "none": "Aucun NVR",
+  "view": "Voir",
+  "col": {
+    "name": "Nom",
+    "address": "Adresse",
+    "login": "Identifiant"
+  },
+  "field": {
+    "name": "Nom",
+    "address": "Adresse",
+    "https": "HTTPS",
+    "login": "Identifiant",
+    "password": "Mot de passe"
+  },
+  "picker": "NVR",
+  "typed": "Saisir une adresse",
+  "open": "Ouvrir",
+  "keep": "Enregistrer ce NVR",
+  "kept": "NVR enregistré",
+  "refresh": "Actualiser",
+  "back": "Mosaïque",
+  "channel": "Canal {n}",
+  "channelNamed": "{n} · {name}",
+  "online": "En ligne",
+  "offline": "Hors ligne",
+  "channels": "{count, plural, one {# canal} other {# canaux}}",
+  "noChannels": "Aucun canal",
+  "closed": "Aucun NVR ouvert",
+  "image": "Image du canal",
+  "seeCameras": "Voir les caméras",
+  "badge": "NVR",
+  "showPassword": "Afficher le mot de passe",
+  "hidePassword": "Masquer le mot de passe",
+  "error": {
+    "auth_failed": "Identifiant ou mot de passe refusé",
+    "auth_locked": "Deux refus d'affilée : plus d'essai avec ces identifiants",
+    "auth_insecure": "Authentification en clair refusée : passer en HTTPS",
+    "bad_address": "Adresse illisible (ex. 192.168.1.20 ou 192.168.1.20:8080)",
+    "duplicate_name": "Nom déjà utilisé",
+    "empty_field": "Champ vide",
+    "forbidden": "Accès refusé à ce compte",
+    "internal": "Erreur interne",
+    "io": "Fichier des NVR inaccessible",
+    "no_picture": "Pas d'image",
+    "not_a_recorder": "Pas un enregistreur Hikvision",
+    "not_found": "NVR introuvable",
+    "unreachable": "Injoignable",
+    "unknown": "Erreur"
+  }
+}

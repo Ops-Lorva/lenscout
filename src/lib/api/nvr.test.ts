@@ -1,0 +1,109 @@
+import { expect, test, vi } from 'vitest';
+
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke,
+  Channel: class {
+    onmessage: (m: unknown) => void = () => {};
+  },
+}));
+import {
+  channelLabel, createRecorder, decodeMessage, gridColumns, isNvrModel, openRecorder, recorderAddress, relaunchAfter,
+  TileImages, updateRecorder, watchRecorder,
+} from './nvr';
+import { errorKey } from './errors';
+
+test('un message brut porte le canal sur 4 octets puis le JPEG', () => {
+  const raw = new Uint8Array([0, 0, 1, 2, 0xff, 0xd8, 9]).buffer;
+  const m = decodeMessage(raw);
+  expect(m).toMatchObject({ kind: 'frame', channel: 258 });
+  expect(m.kind === 'frame' && [...new Uint8Array(m.jpeg)]).toEqual([0xff, 0xd8, 9]);
+});
+
+test('un échec de canal arrive en JSON', () => {
+  expect(decodeMessage({ channel: 3, error: 'no_picture' })).toEqual({ kind: 'failed', channel: 3, error: 'no_picture' });
+  expect(decodeMessage(new Uint8Array([0, 1]).buffer)).toEqual({ kind: 'invalid' });
+  expect(decodeMessage('x')).toEqual({ kind: 'invalid' });
+});
+
+test('les codes NVR ont leur libellé', () => {
+  for (const code of ['bad_address', 'auth_locked', 'not_a_recorder', 'no_picture', 'forbidden', 'auth_failed', 'unreachable']) {
+    expect(errorKey(code)).toBe(`error.${code}`);
+  }
+});
+
+test('jamais de relance après un refus', () => {
+  for (const code of ['auth_failed', 'auth_locked', 'auth_insecure', 'not_found', 'forbidden']) expect(relaunchAfter(code)).toBe(false);
+  expect(relaunchAfter('unreachable')).toBe(true);
+});
+
+test('le nom du canal, sinon son numéro', () => {
+  expect(channelLabel({ id: 3, kind: 'ip', name: 'Quai', online: true })).toEqual({ key: 'nvr.channelNamed', values: { n: 3, name: 'Quai' } });
+  expect(channelLabel({ id: 3, kind: 'ip', name: null, online: null })).toEqual({ key: 'nvr.channel', values: { n: 3 } });
+});
+
+test('la mosaïque est carrée comme celle d’un enregistreur', () => {
+  expect([1, 2, 4, 5, 9, 16, 17, 32].map(gridColumns)).toEqual([1, 2, 2, 3, 3, 4, 5, 6]);
+  expect(gridColumns(0)).toBe(1);
+});
+
+test('les modèles d’enregistreurs sont reconnus (miroir de NVR_PREFIXES)', () => {
+  for (const m of ['DS-9616NI-ST', 'DS-7608NI-K2', 'ds-7732ni-i4', 'iDS-7208HQHI', 'LTN8708K-P8', 'NVR-108']) expect(isNvrModel(m)).toBe(true);
+  for (const m of ['DS-2CD2043G2-I', 'AXIS P3245-V', '', null]) expect(isNvrModel(m)).toBe(false);
+});
+
+test('l’adresse affichée garde le schéma seulement en https', () => {
+  expect(recorderAddress({ address: '10.0.0.5', https: false })).toBe('10.0.0.5');
+  expect(recorderAddress({ address: '10.0.0.5:8443', https: true })).toBe('https://10.0.0.5:8443');
+});
+
+test('enregistrer et modifier passent les champs et le mot de passe à part', async () => {
+  invoke.mockReset().mockResolvedValue({});
+  const fields = { name: 'A', address: '10.0.0.5', https: false, login: 'admin' };
+  await createRecorder(fields, 'pw');
+  expect(invoke).toHaveBeenLastCalledWith('cmd_recorder_create', { fields, password: 'pw' });
+  await updateRecorder('r1', fields, null);
+  expect(invoke).toHaveBeenLastCalledWith('cmd_recorder_update', { id: 'r1', fields, password: null });
+});
+
+test('ouvrir un enregistreur enregistré ou saisi', async () => {
+  invoke.mockReset().mockResolvedValue({ info: {}, channels: [] });
+  await openRecorder({ id: 'r1' });
+  expect(invoke).toHaveBeenLastCalledWith('cmd_nvr_open', { id: 'r1', direct: null });
+  await openRecorder({ direct: { address: ' 10.0.0.5 ', https: false, login: 'admin', password: 'pw' } });
+  expect(invoke).toHaveBeenLastCalledWith('cmd_nvr_open', {
+    id: null, direct: { address: '10.0.0.5', https: false, login: 'admin', password: 'pw' },
+  });
+});
+
+test('le suivi répartit images et échecs par canal', async () => {
+  invoke.mockReset();
+  let channel: { onmessage: (m: unknown) => void } | null = null;
+  invoke.mockImplementation((_cmd: string, args: { onFrame: typeof channel }) => {
+    channel = args.onFrame;
+    return Promise.resolve();
+  });
+  const frames: number[] = [];
+  const failures: [number, string][] = [];
+  await watchRecorder(2, (ch) => frames.push(ch), (ch, code) => failures.push([ch, code]));
+  expect(invoke).toHaveBeenLastCalledWith('cmd_nvr_watch', expect.objectContaining({ focus: 2 }));
+  channel!.onmessage(new Uint8Array([0, 0, 0, 2, 0xff, 0xd8]).buffer);
+  channel!.onmessage({ channel: 4, error: 'no_picture' });
+  expect(frames).toEqual([2]);
+  expect(failures).toEqual([[4, 'no_picture']]);
+});
+
+test('une image par canal : la nouvelle URL révoque l’ancienne', () => {
+  const revoked: string[] = [];
+  let n = 0;
+  const shown: Record<number, string> = {};
+  const t = new TileImages((ch, url) => (url ? (shown[ch] = url) : delete shown[ch]), () => `blob:${++n}`, (u) => revoked.push(u));
+  t.push(1, new ArrayBuffer(1));
+  t.push(2, new ArrayBuffer(1));
+  t.push(1, new ArrayBuffer(1));
+  expect(shown).toEqual({ 1: 'blob:3', 2: 'blob:2' });
+  expect(revoked).toEqual(['blob:1']);
+  t.clear();
+  expect(revoked.sort()).toEqual(['blob:1', 'blob:2', 'blob:3']);
+  expect(shown).toEqual({});
+});

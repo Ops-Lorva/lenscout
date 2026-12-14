@@ -48,6 +48,11 @@ export const CODES = [
   'temp_ip_busy',
   'temp_ip_failed',
   'temp_ip_left',
+  'bad_address',
+  'auth_locked',
+  'not_a_recorder',
+  'no_picture',
+  'forbidden',
   'internal',
 ] as const;
 

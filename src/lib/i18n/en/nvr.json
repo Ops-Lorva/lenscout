@@ -1,0 +1,62 @@
+{
+  "tab": {
+    "accounts": "Accounts",
+    "nvr": "NVR",
+    "camera": "Camera"
+  },
+  "add": "Add",
+  "edit": "Edit",
+  "remove": "Delete",
+  "confirmRemove": "Confirm",
+  "save": "Save",
+  "cancel": "Cancel",
+  "none": "No NVR",
+  "view": "View",
+  "col": {
+    "name": "Name",
+    "address": "Address",
+    "login": "Username"
+  },
+  "field": {
+    "name": "Name",
+    "address": "Address",
+    "https": "HTTPS",
+    "login": "Username",
+    "password": "Password"
+  },
+  "picker": "NVR",
+  "typed": "Type an address",
+  "open": "Open",
+  "keep": "Save this NVR",
+  "kept": "NVR saved",
+  "refresh": "Refresh",
+  "back": "Mosaic",
+  "channel": "Channel {n}",
+  "channelNamed": "{n} · {name}",
+  "online": "Online",
+  "offline": "Offline",
+  "channels": "{count, plural, one {# channel} other {# channels}}",
+  "noChannels": "No channels",
+  "closed": "No NVR open",
+  "image": "Channel image",
+  "seeCameras": "View cameras",
+  "badge": "NVR",
+  "showPassword": "Show password",
+  "hidePassword": "Hide password",
+  "error": {
+    "auth_failed": "Username or password refused",
+    "auth_locked": "Refused twice in a row: no more attempts with these credentials",
+    "auth_insecure": "Clear-text authentication refused: switch to HTTPS",
+    "bad_address": "Unreadable address (e.g. 192.168.1.20 or 192.168.1.20:8080)",
+    "duplicate_name": "Name already used",
+    "empty_field": "Empty field",
+    "forbidden": "Access denied for this account",
+    "internal": "Internal error",
+    "io": "NVR file unavailable",
+    "no_picture": "No image",
+    "not_a_recorder": "Not a Hikvision recorder",
+    "not_found": "NVR not found",
+    "unreachable": "Unreachable",
+    "unknown": "Error"
+  }
+}

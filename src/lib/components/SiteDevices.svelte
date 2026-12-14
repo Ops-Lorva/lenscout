@@ -7,6 +7,7 @@
     absent, DEVICE_KINDS, deviceKey, deviceName, devicesCsvRows, filterDevices, forgetDevice, frameIp, stale, type DeviceKind, type SeenDevice,
   } from '#lib/api/siteNet.ts';
   import { csvLang, csvName, toCsv } from '#lib/csv.ts';
+  import { openNvr } from '#lib/stores/nav.ts';
 
   // Inventaire du réseau du compte, dans la page Site : filtre par type,
   // recherche, export de la vue, Oublier en deux clics (comme les caméras
@@ -108,7 +109,7 @@
           <th style="width:96px">{$_('sitenet.col.kind')}</th>
           <th>{$_('sitenet.col.name')}</th>
           <th style="width:120px">{$_('sitenet.col.seen')}</th>
-          <th style="width:176px"></th>
+          <th style="width:230px"></th>
         </tr>
       </thead>
       <tbody>
@@ -126,6 +127,7 @@
             <td class="dim-t cut" title={gone ? $_('sitenet.absent') : undefined}>{#if gone}<i class="absent" aria-label={$_('sitenet.absent')}></i>{/if}{seenOn(d.last_seen)}</td>
             <td class="ra">
               {#if ip !== null}<button class="mini" type="button" onclick={(e) => { e.stopPropagation(); onFrame(ip); }}>{$_('network.frame')}</button>{/if}
+              {#if d.kind === 'nvr'}<button class="mini" type="button" onclick={(e) => { e.stopPropagation(); openNvr({ address: d.ip }); }}>{$_('nvr.seeCameras')}</button>{/if}
               <button class="mini" type="button" class:danger={forgetting === deviceKey(d)} onclick={(e) => { e.stopPropagation(); void forget(d); }}>
                 {forgetting === deviceKey(d) ? $_('sitenet.confirmForget') : $_('sitenet.forget')}
               </button>

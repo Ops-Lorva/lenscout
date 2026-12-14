@@ -8,6 +8,7 @@ use commands::accounts::{
 };
 use commands::configure::{PreviewStore, TempIpJournal, cmd_apply_action, cmd_batch_apply, cmd_batch_preview};
 use commands::report::{cmd_save_report, cmd_save_xlsx};
+use commands::nvr::{NvrState, cmd_nvr_close, cmd_nvr_open, cmd_nvr_stop, cmd_nvr_watch, cmd_recorder_create, cmd_recorder_password, cmd_recorder_remove, cmd_recorder_update, cmd_recorders_list};
 use commands::login_test::{LoginTestState, cmd_login_test, cmd_login_test_cancel};
 use commands::site_survey::{SiteSurveyState, cmd_site_survey, cmd_site_survey_cancel};
 use commands::ops::{OpsStore, cmd_ops_close, cmd_ops_creds_step, cmd_ops_preview, cmd_ops_step};
@@ -50,6 +51,7 @@ pub fn run() {
         .manage(PreviewStore::default())
         .manage(OpsStore::default())
         .manage(JoinState::default())
+        .manage(NvrState::default())
         .setup(move |app| {
             // Installeurs laissés par une mise à jour précédente.
             updater::cleanup_old_updates();
@@ -61,6 +63,8 @@ pub fn run() {
             migration_incomplete |= !absorb_old_accounts(&mut book, &aside);
             app.manage(StartupNotice(Mutex::new(notice_code(&startup, migration_incomplete))));
             app.manage(Mutex::new(book));
+            // Enregistreurs (NVR) : leur propre fichier, même scellement.
+            app.manage(Mutex::new(lenscout_core::recorders::load_or_quarantine(config_dir.join("recorders.json"))));
             // IP temporaire laissée par une session tuée : retirée avant toute
             // action. Un échec est journalisé et n'empêche pas le démarrage ;
             // le journal reste pour la prochaine fois.
@@ -136,6 +140,15 @@ pub fn run() {
             cmd_identify_camera,
             cmd_stream_stop,
             cmd_stream_ack,
+            cmd_recorders_list,
+            cmd_recorder_create,
+            cmd_recorder_update,
+            cmd_recorder_password,
+            cmd_recorder_remove,
+            cmd_nvr_open,
+            cmd_nvr_watch,
+            cmd_nvr_stop,
+            cmd_nvr_close,
             cmd_check_update,
             cmd_apply_update,
         ])

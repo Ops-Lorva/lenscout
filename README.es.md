@@ -94,11 +94,19 @@ en francés, inglés y español.
   equipo se guarda con su tipo, fabricante y nombre, cuenta como ocupado hasta
   «Olvidar», y por encima del 80 % de uso LenScout propone una máscara más amplia.
   Exportación CSV.
+- Pestaña **NVR**: guarde grabadores Hikvision (dirección, usuario, contraseña — sellada
+  como la de las cuentas).
 
 ### Encuadre
 - Conéctese a una cámara con la cuenta elegida y vea su vídeo en directo, lo bastante
   fluido para orientar y enfocar la cámara durante la instalación. Vistas multisensor,
   zoom y enfoque.
+- Pestaña **NVR**: abra un grabador Hikvision guardado, o escriba su dirección y sus
+  credenciales, y vea todos sus canales como en su pantalla — nombre, en línea /
+  desconectado, una imagen fija por canal cada 5 s, y un clic amplía un canal a 2
+  imágenes/s. Útil cuando la página web de un grabador antiguo ya no abre en un
+  navegador. Solo lectura (únicamente `GET` ISAPI), dos peticiones a la vez como máximo,
+  y parada al primer usuario rechazado.
 
 ### Hora
 - Fije el servidor NTP y la zona horaria en una o varias cámaras seleccionadas.

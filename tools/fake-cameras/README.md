@@ -264,3 +264,22 @@ python3 -I emulate.py --selftest
 - **Port privilégié.** Le port 80 impose `sudo`. L'auto-test utilise `--port 8080`
   sur loopback, mais LenScout, lui, ne balaie **que** le port 80 : le vrai test
   se fait bien en `sudo … --config fleet.json`.
+
+## 7. Faux enregistreur Hikvision (mosaïque NVR)
+
+`fake_nvr.py` imite un vieil enregistreur 16 voies pour l'onglet NVR : mêmes URL
+ISAPI que le vrai (`deviceInfo`, `InputProxy/channels` et `/status`, images
+`StreamingProxy/channels/<N>01/picture` et `Streaming/channels/<N>01/picture`,
+403 sur la liste des flux et `httpPreview`), Digest, verrouillage après
+`--lock-after` échecs, refus de tout `PUT`/`POST`/`DELETE`. Les images sont des
+mires de synthèse (Pillow si présent, sinon une image unie).
+
+```sh
+python3 fake_nvr.py --port 8090 --channels 16 --offline 5,12
+# --no-proxy-picture : 403 sur StreamingProxy, pour voir le repli
+# --delay 0.15      : temps de réponse d'une image
+```
+
+Dans LenScout : Comptes > NVR > Ajouter, adresse `127.0.0.1:8090`, identifiant
+`admin`, mot de passe `Mosaique-2026` (`--password` pour un autre). Le journal
+affiche chaque requête avec le nombre en cours et le pic : jamais plus de 2.

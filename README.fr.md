@@ -95,11 +95,19 @@ en français, en anglais et en espagnol.
   appareil est retenu avec son type, son constructeur et son nom, compte comme pris
   jusqu’à « Oublier », et au-delà de 80 % d’occupation LenScout propose un masque plus
   large. Export CSV.
+- Onglet **NVR** : enregistrez des enregistreurs Hikvision (adresse, identifiant, mot de
+  passe — scellé comme celui des comptes).
 
 ### Cadrage
 - Se connecter à une caméra avec le compte choisi et afficher son flux en direct, assez
   fluide pour orienter la caméra et faire la mise au point pendant la pose. Vues
   multicapteur, zoom et mise au point.
+- Onglet **NVR** : ouvrez un enregistreur Hikvision enregistré, ou saisissez son adresse
+  et ses identifiants, et voyez tous ses canaux comme sur son écran — nom, en ligne / hors
+  ligne, une image fixe par canal toutes les 5 s, et un clic agrandit un canal à 2
+  images/s. Utile quand la page web d’un vieil enregistreur ne s’ouvre plus dans un
+  navigateur. Lecture seule (uniquement des `GET` ISAPI), deux requêtes à la fois au plus,
+  et arrêt dès un identifiant refusé.
 
 ### Heure
 - Régler le serveur NTP et le fuseau horaire sur une ou plusieurs caméras sélectionnées.
