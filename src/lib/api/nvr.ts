@@ -88,16 +88,20 @@ export const openRecorder = (target: { id: string } | { direct: Direct }) =>
     : { id: null, direct: { ...target.direct, address: target.direct.address.trim(), login: target.direct.login.trim() } });
 
 export type NvrMessage =
-  | { kind: 'frame'; channel: number; jpeg: ArrayBuffer }
+  | { kind: 'frame'; channel: number; jpeg: ArrayBuffer; direct: boolean }
   | { kind: 'failed'; channel: number; error: string }
   | { kind: 'paused'; seconds: number }
   | { kind: 'invalid' };
 
-/** Image : 4 octets de n° de canal (gros-boutiste) puis le JPEG ; échec et pause : JSON. */
+/**
+ * Image : 4 octets de n° de canal (gros-boutiste), 1 octet d'origine (1 :
+ * prise sur la caméra, repli de Rust), puis le JPEG ; échec et pause : JSON.
+ */
 export function decodeMessage(m: unknown): NvrMessage {
   if (m instanceof ArrayBuffer) {
-    if (m.byteLength < 5) return { kind: 'invalid' };
-    return { kind: 'frame', channel: new DataView(m).getUint32(0), jpeg: m.slice(4) };
+    if (m.byteLength < 6) return { kind: 'invalid' };
+    const v = new DataView(m);
+    return { kind: 'frame', channel: v.getUint32(0), jpeg: m.slice(5), direct: v.getUint8(4) === 1 };
   }
   if (m && typeof m === 'object' && typeof (m as { channel?: unknown }).channel === 'number') {
     const f = m as { channel: number; error?: unknown };
@@ -116,14 +120,14 @@ export function decodeMessage(m: unknown): NvrMessage {
  */
 export function watchRecorder(
   focus: number | null,
-  onFrame: (channel: number, jpeg: ArrayBuffer) => void,
+  onFrame: (channel: number, jpeg: ArrayBuffer, direct: boolean) => void,
   onFailure: (channel: number, code: string) => void,
   onPause: (seconds: number) => void = () => {},
 ): Promise<void> {
   const ch = new IpcChannel<unknown>();
   ch.onmessage = (m) => {
     const d = decodeMessage(m);
-    if (d.kind === 'frame') onFrame(d.channel, d.jpeg);
+    if (d.kind === 'frame') onFrame(d.channel, d.jpeg, d.direct);
     else if (d.kind === 'failed') onFailure(d.channel, d.error);
     else if (d.kind === 'paused') onPause(d.seconds);
   };
@@ -139,14 +143,20 @@ const FINAL = ['auth_failed', 'auth_locked', 'auth_insecure', 'not_found', 'forb
 export const relaunchAfter = (e: unknown): boolean => !(typeof e === 'string' && FINAL.includes(e));
 
 /**
- * Pastille et mention d'une vignette. « Hors ligne » seulement quand
+ * Pastille, mention et marque d'une vignette. « Hors ligne » seulement quand
  * l'enregistreur le dit (`online === false`) ; un état qu'il ne donne pas
  * reste neutre ; une image ratée ne change pas la pastille, elle ajoute sa
  * mention (l'enregistreur peut voir la caméra sans savoir en tirer une image).
+ * `direct` : la dernière image vient de la caméra (repli), marque discrète.
  */
-export function tileState(c: NvrChannel, failure: string | undefined): { dot: 'on' | 'off' | 'unknown'; note: string | null } {
-  if (c.online === false) return { dot: 'off', note: 'nvr.offline' };
-  return { dot: c.online ? 'on' : 'unknown', note: failure ? `nvr.error.${failure}` : null };
+export function tileState(
+  c: NvrChannel,
+  failure: string | undefined,
+  direct = false,
+): { dot: 'on' | 'off' | 'unknown'; note: string | null; mark: string | null } {
+  if (c.online === false) return { dot: 'off', note: 'nvr.offline', mark: null };
+  const note = failure ? `nvr.error.${failure}` : null;
+  return { dot: c.online ? 'on' : 'unknown', note, mark: direct && !note ? 'nvr.direct' : null };
 }
 
 export const channelLabel = (c: NvrChannel): { key: string; values: Record<string, string | number> } =>

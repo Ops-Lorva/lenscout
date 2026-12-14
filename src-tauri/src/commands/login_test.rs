@@ -27,14 +27,15 @@ const LOGIN_PARALLEL: usize = 16;
 /// aussi des essais. Vu sur DS-2CD2132F-IWS (17/11/2026) : verrouillage actif,
 /// nombre d'essais non réglable (`/ISAPI/Security/illegalLoginLock` ne rend
 /// que `<enabled>`), donc le seuil fixe du firmware. LTS non vérifiée.
-const LOGIN_GUARD: LoginGuard = LoginGuard { max_denials: 2, window: Duration::from_secs(30 * 60) };
+pub(crate) const LOGIN_GUARD: LoginGuard = LoginGuard { max_denials: 2, window: Duration::from_secs(30 * 60) };
 
 /// Le test en cours (un seul, remplacé au démarrage du suivant) et les refus
 /// de la session, partagés entre passages.
 #[derive(Default)]
 pub struct LoginTestState {
     runs: Mutex<Runs>,
-    denials: Mutex<DenialLog>,
+    /// Partagés avec le repli du NVR sur les caméras (`nvr::SiteAccess`).
+    denials: Arc<Mutex<DenialLog>>,
 }
 
 #[derive(Default)]
@@ -49,6 +50,11 @@ const MAX_EARLY: usize = 64;
 
 // Même mécanisme que `FreeIpsState` (commands/free_ips.rs).
 impl LoginTestState {
+    /// Les refus de la session, pour toute lecture qui essaie le compte sur une caméra.
+    pub(crate) fn denial_log(&self) -> Arc<Mutex<DenialLog>> {
+        self.denials.clone()
+    }
+
     /// Le jeton du passage `id` (déjà annulé s'il l'a été avant de démarrer) ;
     /// le passage précédent est annulé.
     fn begin(&self, id: u64) -> CancellationToken {

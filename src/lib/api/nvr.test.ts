@@ -13,11 +13,14 @@ import {
 } from './nvr';
 import { errorKey } from './errors';
 
-test('un message brut porte le canal sur 4 octets puis le JPEG', () => {
-  const raw = new Uint8Array([0, 0, 1, 2, 0xff, 0xd8, 9]).buffer;
+test('un message brut porte le canal sur 4 octets, son origine sur 1, puis le JPEG', () => {
+  const raw = new Uint8Array([0, 0, 1, 2, 0, 0xff, 0xd8, 9]).buffer;
   const m = decodeMessage(raw);
-  expect(m).toMatchObject({ kind: 'frame', channel: 258 });
+  expect(m).toMatchObject({ kind: 'frame', channel: 258, direct: false });
   expect(m.kind === 'frame' && [...new Uint8Array(m.jpeg)]).toEqual([0xff, 0xd8, 9]);
+  // Image prise sur la caméra elle-même.
+  expect(decodeMessage(new Uint8Array([0, 0, 0, 3, 1, 0xff, 0xd8]).buffer)).toMatchObject({ kind: 'frame', channel: 3, direct: true });
+  expect(decodeMessage(new Uint8Array([0, 0, 0, 3, 1]).buffer)).toEqual({ kind: 'invalid' });
 });
 
 test('un échec de canal arrive en JSON', () => {
@@ -33,18 +36,25 @@ test('la pause de l’enregistreur arrive en JSON, en secondes', () => {
 
 test('hors ligne seulement si l’enregistreur le dit ; une image ratée n’est pas une panne', () => {
   const ch = (online: boolean | null) => ({ id: 1, kind: 'ip' as const, name: null, online });
-  expect(tileState(ch(false), undefined)).toEqual({ dot: 'off', note: 'nvr.offline' });
-  expect(tileState(ch(true), undefined)).toEqual({ dot: 'on', note: null });
+  expect(tileState(ch(false), undefined)).toEqual({ dot: 'off', note: 'nvr.offline', mark: null });
+  expect(tileState(ch(true), undefined)).toEqual({ dot: 'on', note: null, mark: null });
   // État inconnu : neutre.
-  expect(tileState(ch(null), undefined)).toEqual({ dot: 'unknown', note: null });
+  expect(tileState(ch(null), undefined)).toEqual({ dot: 'unknown', note: null, mark: null });
   // Échec d'image : le canal reste en ligne (ou inconnu), avec sa mention, jamais en panne.
-  expect(tileState(ch(true), 'no_picture')).toEqual({ dot: 'on', note: 'nvr.error.no_picture' });
-  expect(tileState(ch(null), 'no_picture')).toEqual({ dot: 'unknown', note: 'nvr.error.no_picture' });
-  expect(tileState(ch(false), 'no_picture')).toEqual({ dot: 'off', note: 'nvr.offline' });
+  expect(tileState(ch(true), 'no_picture')).toEqual({ dot: 'on', note: 'nvr.error.no_picture', mark: null });
+  expect(tileState(ch(null), 'no_picture')).toEqual({ dot: 'unknown', note: 'nvr.error.no_picture', mark: null });
+  expect(tileState(ch(false), 'no_picture')).toEqual({ dot: 'off', note: 'nvr.offline', mark: null });
+});
+
+test('une image servie par la caméra porte sa marque, tant qu’aucun échec ne la remplace', () => {
+  const ch = { id: 1, kind: 'ip' as const, name: null, online: true };
+  expect(tileState(ch, undefined, true)).toEqual({ dot: 'on', note: null, mark: 'nvr.direct' });
+  expect(tileState(ch, 'camera_refused', true)).toEqual({ dot: 'on', note: 'nvr.error.camera_refused', mark: null });
+  expect(tileState({ ...ch, online: false }, undefined, true)).toEqual({ dot: 'off', note: 'nvr.offline', mark: null });
 });
 
 test('les codes NVR ont leur libellé', () => {
-  for (const code of ['paused', 'bad_address', 'auth_locked', 'not_a_recorder', 'no_picture', 'forbidden', 'auth_failed', 'unreachable']) {
+  for (const code of ['paused', 'bad_address', 'auth_locked', 'not_a_recorder', 'no_picture', 'camera_refused', 'forbidden', 'auth_failed', 'unreachable']) {
     expect(errorKey(code)).toBe(`error.${code}`);
   }
 });
@@ -52,6 +62,8 @@ test('les codes NVR ont leur libellé', () => {
 test('jamais de relance après un refus', () => {
   for (const code of ['auth_failed', 'auth_locked', 'auth_insecure', 'not_found', 'forbidden']) expect(relaunchAfter(code)).toBe(false);
   expect(relaunchAfter('unreachable')).toBe(true);
+  // Le refus d'une caméra ne touche que son canal : la mosaïque continue.
+  expect(relaunchAfter('camera_refused')).toBe(true);
 });
 
 test('le nom du canal, sinon son numéro', () => {
@@ -125,15 +137,16 @@ test('le suivi répartit images et échecs par canal', async () => {
     channel = args.onFrame;
     return Promise.resolve();
   });
-  const frames: number[] = [];
+  const frames: [number, boolean][] = [];
   const failures: [number, string][] = [];
   const pauses: number[] = [];
-  await watchRecorder(2, (ch) => frames.push(ch), (ch, code) => failures.push([ch, code]), (s) => pauses.push(s));
+  await watchRecorder(2, (ch, _jpeg, direct) => frames.push([ch, direct]), (ch, code) => failures.push([ch, code]), (s) => pauses.push(s));
   expect(invoke).toHaveBeenLastCalledWith('cmd_nvr_watch', expect.objectContaining({ focus: 2 }));
-  channel!.onmessage(new Uint8Array([0, 0, 0, 2, 0xff, 0xd8]).buffer);
+  channel!.onmessage(new Uint8Array([0, 0, 0, 2, 0, 0xff, 0xd8]).buffer);
+  channel!.onmessage(new Uint8Array([0, 0, 0, 3, 1, 0xff, 0xd8]).buffer);
   channel!.onmessage({ channel: 4, error: 'no_picture' });
   channel!.onmessage({ paused: 60 });
-  expect(frames).toEqual([2]);
+  expect(frames).toEqual([[2, false], [3, true]]);
   expect(failures).toEqual([[4, 'no_picture']]);
   expect(pauses).toEqual([60]);
 });

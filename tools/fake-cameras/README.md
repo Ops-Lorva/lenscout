@@ -102,6 +102,7 @@ mots de passe) + **1 Hikvision**. La **P4705-PLVE** a 2 capteurs et 3 vues
 | 9 | `POST /axis-cgi/pwdgrp.cgi` `action=update`/`add` | Digest | change / crée un identifiant |
 | 10 | `POST /axis-cgi/lensparams/*`, `opticscontrol.cgi` | Digest | réponses de succès minimales (panneau cadrage) |
 | — | `GET /ISAPI/System/deviceInfo` (Hikvision) | **Digest** si activée | XML `<DeviceInfo>` (modèle, série, MAC) ; verrouillage, voir §5 bis |
+| — | `GET /ISAPI/Streaming/channels/101/picture` (Hikvision) | **Digest** si activée | image fixe (mire « CAMERA », Pillow si présent) : repli NVR de LenScout |
 | — | tout autre chemin | — | **404** |
 
 Chaque requête est journalisée sur stdout (heure, IP caméra, IP client, méthode,
@@ -258,9 +259,9 @@ python3 -I emulate.py --selftest
   (défaut 2,5 s). Après migration, l'ancienne IP est reversée au pool.
 - **TLS.** Pas d'https ; prévoir d'autoriser l'http clair côté LenScout pour
   l'activation (voir §2).
-- **Hikvision.** Seul `GET /ISAPI/System/deviceInfo` est imité (ce que lisent
-  l'identification et le test de login), en Digest ; le reste de l'ISAPI ne
-  l'est pas. Pas de SADP : LenScout ne l'entend qu'au balayage HTTP.
+- **Hikvision.** Seuls `GET /ISAPI/System/deviceInfo` (identification, test de
+  login) et l'image fixe `GET /ISAPI/Streaming/channels/101/picture` (repli
+  NVR) sont imités, en Digest ; le reste de l'ISAPI ne l'est pas. Pas de SADP : LenScout ne l'entend qu'au balayage HTTP.
 - **Port privilégié.** Le port 80 impose `sudo`. L'auto-test utilise `--port 8080`
   sur loopback, mais LenScout, lui, ne balaie **que** le port 80 : le vrai test
   se fait bien en `sudo … --config fleet.json`.
@@ -280,6 +281,9 @@ python3 fake_nvr.py --port 8090 --channels 16 --offline 5,12
 # --delay 0.15      : temps de réponse d'une image
 # --no-image 14     : canaux en ligne sans image (404 sur les deux flux)
 # --sub-only 15     : canaux sans image du flux principal (500), secondaire seulement
+# --device-error 14 : canaux dont l'image rend ResponseStatus deviceError (500), comme le vrai V3.4.3
+# --camera 14=10.99.0.2:8000/HIKVISION : caméra annoncée pour le canal 14 (sourceInputPortDescriptor,
+#                     défaut 192.0.2.(100+N):8000/HIKVISION), répétable : cible du repli « direct »
 # --nonce-ttl 30    : nonce Digest périmé au bout de 30 s (401 stale=true)
 # --outage-at 60 --outage-for 40 : panne (plus aucune réponse) de 60 à 100 s
 # --stats 10        : ligne STATS (requêtes et connexions TCP) toutes les 10 s

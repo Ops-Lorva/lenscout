@@ -57,6 +57,28 @@ def _md5(s):
     return hashlib.md5(s.encode("utf-8")).hexdigest()
 
 
+def camera_picture(cam):
+    """Image fixe d'une fausse Hikvision : mire 640x360 « caméra directe »
+    (Pillow si présent), sinon l'image unie de `fake_nvr.py`."""
+    try:
+        import io
+        from PIL import Image, ImageDraw
+    except ImportError:  # pragma: no cover
+        import os
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from fake_nvr import PLAIN_JPEG
+        return PLAIN_JPEG
+    img = Image.new("RGB", (640, 360), (24, 96, 72))
+    d = ImageDraw.Draw(img)
+    for x in range(0, 640, 40):
+        d.line([(x, 0), (x, 360)], fill=(40, 120, 92))
+    d.text((24, 24), f"CAMERA {cam.model}", fill=(255, 255, 255))
+    d.text((24, 300), datetime.now().strftime("%Y-%m-%d %H:%M:%S"), fill=(255, 255, 255))
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=70)
+    return out.getvalue()
+
+
 _AUTH_FIELD = re.compile(r'(\w+)=(?:"([^"]*)"|([^,\s]+))')
 
 
@@ -426,9 +448,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/axis-cgi/systemready.cgi" and method == "POST":
             return self._systemready()
 
-        # Hikvision : identité (le reste de ses endpoints n'est pas imité).
+        # Hikvision : identité et image fixe (le reste de ses endpoints n'est pas imité).
         if path == "/ISAPI/System/deviceInfo" and method == "GET":
             return self._hik_device_info()
+        if path == "/ISAPI/Streaming/channels/101/picture" and method == "GET" and self.cam.brand == "hikvision":
+            return self._hik_picture()
 
         # 3 & 9. Comptes
         if path == "/axis-cgi/pwdgrp.cgi":
@@ -531,6 +555,13 @@ class Handler(BaseHTTPRequestHandler):
         self._challenge()
         suffix = f"/{cam.lock_after}" if cam.lock_after else ""
         return f"401 échecs={cam.failures}{suffix}"
+
+    def _hik_picture(self):
+        refused = self._hik_auth()
+        if refused:
+            return refused
+        self._send(200, camera_picture(self.cam), "image/jpeg")
+        return "auth-ok (image)"
 
     def _hik_device_info(self):
         refused = self._hik_auth()

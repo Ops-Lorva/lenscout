@@ -53,6 +53,7 @@ export const CODES = [
   'auth_locked',
   'not_a_recorder',
   'no_picture',
+  'camera_refused',
   'forbidden',
   'internal',
   'paused',

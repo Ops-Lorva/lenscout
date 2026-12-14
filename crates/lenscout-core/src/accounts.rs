@@ -1504,6 +1504,17 @@ impl AccountBook {
         Ok((s.recorder.clone(), Credentials { login: s.recorder.login.clone(), password: s.password.clone() }))
     }
 
+    /// Identifiants des caméras du site d'un enregistreur : ceux du compte
+    /// qui le range, jamais ceux de l'enregistreur.
+    pub fn cameras_credentials(&self, recorder_id: &str) -> Result<Credentials, AccountError> {
+        let owner = self
+            .entries
+            .iter()
+            .find(|e| e.recorders.iter().any(|r| r.recorder.id == recorder_id))
+            .ok_or(AccountError::NotFound)?;
+        self.credentials(&owner.account.id)
+    }
+
     /// Pour la fiche du compte, qui le montre à la demande.
     pub fn recorder_password(&self, recorder_id: &str) -> Result<Secret, AccountError> {
         Ok(self.stored_recorder(recorder_id)?.password.clone())

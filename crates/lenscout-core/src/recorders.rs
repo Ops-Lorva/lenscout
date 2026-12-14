@@ -284,6 +284,20 @@ mod tests {
     }
 
     #[test]
+    fn the_cameras_of_a_recorder_use_the_credentials_of_its_account() {
+        let dir = TmpDir::new("lenscout-recorders");
+        let mut b = book(&dir);
+        b.create_full("Site A", "root", Secret::new("a".into()), AccountNetwork::default(), vec![rin("A", "10.0.0.5", Some(PWD))]).unwrap();
+        let acc = b
+            .create_full("Site B", "viewer", Secret::new("cam-b".into()), AccountNetwork::default(), vec![rin("B", "10.0.0.6", Some(PWD))])
+            .unwrap();
+        let id = &b.recorders(&acc.id).unwrap()[0].id;
+        let c = book(&dir).cameras_credentials(id).unwrap();
+        assert_eq!((c.login.as_str(), c.password.expose()), ("viewer", "cam-b"));
+        assert!(matches!(b.cameras_credentials("zzz"), Err(AccountError::NotFound)));
+    }
+
+    #[test]
     fn update_keeps_unchanged_passwords_and_drops_removed_recorders() {
         let dir = TmpDir::new("lenscout-recorders");
         let mut b = book(&dir);

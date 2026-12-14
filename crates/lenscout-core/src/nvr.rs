@@ -24,12 +24,20 @@
 //! répond plus, et jamais plus de `MAX_AUTH_FAILURES` refus
 //! d'authentification d'affilée (Hikvision verrouille le compte après
 //! quelques échecs, le bon mot de passe compris).
+//!
+//! Sur ce même DS-9616NI-ST, trois canaux (caméras récentes) répondent
+//! `ResponseStatus` `deviceError` aux quatre voies d'image : l'enregistreur
+//! ne sait pas en tirer une image fixe. Repli (`Fallback`) : l'image prise sur
+//! la caméra elle-même, adresse lue dans `InputProxy/channels`, avec les
+//! identifiants du compte, sous les protections des commandes caméra.
 
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use serde::Serialize;
 use tokio::time::Instant;
@@ -163,6 +171,14 @@ pub enum NvrError {
     /// Disjoncteur ouvert : rien n'est parti ; reste de la pause.
     #[error("enregistreur en pause")]
     Paused(Duration),
+    /// `ResponseStatus` `deviceError` : l'enregistreur a répondu qu'il ne
+    /// sait pas tirer d'image de ce canal. Une réponse, pas une panne.
+    #[error("l'enregistreur ne sait pas")]
+    DeviceError,
+    /// La caméra du canal a refusé les identifiants du compte : plus aucun
+    /// essai sur elle avant une nouvelle ouverture.
+    #[error("refus de la caméra")]
+    CameraRefused,
     #[error(transparent)]
     Net(#[from] NetError),
 }
@@ -195,6 +211,53 @@ pub struct RecorderInfo {
 pub struct Listing {
     pub info: RecorderInfo,
     pub channels: Vec<Channel>,
+    /// Caméra de chaque canal IP, quand l'enregistreur la donne : pour le
+    /// repli (`Fallback`), jamais envoyé au front.
+    #[serde(skip)]
+    pub cameras: HashMap<u32, CameraAddr>,
+}
+
+/// Langage d'une caméra pour une image fixe.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Api {
+    /// Hikvision : `GET /ISAPI/Streaming/channels/101/picture`.
+    Isapi,
+    /// Axis : `GET /axis-cgi/jpg/image.cgi`.
+    Vapix,
+}
+
+/// Caméra derrière un canal IP, lue dans `sourceInputPortDescriptor`.
+/// `api` : `None` quand le protocole déclaré ne dit pas la marque (ONVIF…).
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+pub struct CameraAddr {
+    pub ip: Ipv4Addr,
+    pub port: u16,
+    pub api: Option<Api>,
+}
+
+/// Adresse de la caméra d'un bloc `InputProxyChannel`, d'après la
+/// documentation ISAPI (`sourceInputPortDescriptor`) : `ipAddress`,
+/// `managePortNo`, et le protocole dans `proxyProtocol` (`adminProtocol` sur
+/// les vieux firmwares). Le relevé du DS-9616NI-ST ne garde pas ce bloc :
+/// NON VÉRIFIÉ sur un vrai enregistreur. Un nom d'hôte (`hostName`) ou une
+/// IPv6 n'est pas lu : la garde de sous-réseau ne juge qu'une IPv4.
+/// `HIKVISION` : `managePortNo` est le port SDK (8000), l'image passe par le
+/// port web, 80 ; un autre protocole (ONVIF…) y met son port HTTP.
+fn camera_of(channel: &str) -> Option<CameraAddr> {
+    let desc = *blocks(channel, "sourceInputPortDescriptor").first()?;
+    let ip: Ipv4Addr = tag(desc, "ipAddress")?.parse().ok()?;
+    if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+        return None;
+    }
+    let protocol = tag(desc, "proxyProtocol").or_else(|| tag(desc, "adminProtocol")).unwrap_or_default().to_ascii_uppercase();
+    let api = match protocol.as_str() {
+        "HIKVISION" => Some(Api::Isapi),
+        "AXIS" => Some(Api::Vapix),
+        _ => None,
+    };
+    let declared = tag(desc, "managePortNo").and_then(|p| p.parse::<u16>().ok()).filter(|p| *p != 0);
+    let port = if api == Some(Api::Isapi) { 80 } else { declared.unwrap_or(80) };
+    Some(CameraAddr { ip, port, api })
 }
 
 /// Texte du premier `<tag>…</tag>` (ISAPI : pas de préfixe d'espace de noms).
@@ -286,10 +349,14 @@ pub async fn list(http: &dyn CameraHttp, base: &str, creds: &Credentials, gate: 
     let info = RecorderInfo { name: tag(&xml, "deviceName"), model: tag(&xml, "model"), firmware: tag(&xml, "firmwareVersion") };
 
     let mut channels = Vec::new();
+    let mut cameras = HashMap::new();
     if let Some(xml) = optional(http, base, "/ISAPI/ContentMgmt/InputProxy/channels", creds, gate).await? {
         for b in blocks(&xml, "InputProxyChannel") {
             if let Some(id) = tag(b, "id").and_then(|s| s.parse().ok()) {
                 channels.push(Channel { id, kind: ChannelKind::Ip, name: tag(b, "name"), online: None });
+                if let Some(cam) = camera_of(b) {
+                    cameras.insert(id, cam);
+                }
             }
         }
     }
@@ -315,7 +382,7 @@ pub async fn list(http: &dyn CameraHttp, base: &str, creds: &Credentials, gate: 
             }
         }
     }
-    Ok(Listing { info, channels })
+    Ok(Listing { info, channels, cameras })
 }
 
 /// Chemin ISAPI d'une image.
@@ -325,6 +392,14 @@ pub enum Via {
     /// pour un canal IP même sur un enregistreur hybride.
     Proxy,
     Streaming,
+    /// Repli : la caméra du canal elle-même (`Fallback`), dans son langage.
+    Camera(Api),
+}
+
+impl Source {
+    fn is_camera(&self) -> bool {
+        matches!(self.via, Via::Camera(_))
+    }
 }
 
 /// D'où vient l'image d'un canal : chemin et flux, principal (`<N>01`) ou
@@ -340,7 +415,8 @@ pub struct Source {
 fn picture_url(base: &str, channel: u32, source: Source) -> String {
     let path = match source.via {
         Via::Proxy => "/ISAPI/ContentMgmt/StreamingProxy/channels",
-        Via::Streaming => "/ISAPI/Streaming/channels",
+        // Une source caméra ne passe pas par ici (`camera_url`).
+        Via::Streaming | Via::Camera(_) => "/ISAPI/Streaming/channels",
     };
     let stream = if source.sub { 2 } else { 1 };
     url(base, &format!("{path}/{channel}0{stream}/picture"))
@@ -356,19 +432,191 @@ fn rotation(kind: ChannelKind) -> Vec<Source> {
     [false, true].iter().flat_map(|&sub| vias.iter().map(move |&via| Source { via, sub })).collect()
 }
 
-/// Image fixe d'un canal par UNE requête sur `source`.
-pub async fn picture(http: &dyn CameraHttp, base: &str, creds: &Credentials, guards: &Guards, channel: u32, source: Source) -> Result<Bytes, NvrError> {
-    let (status, body) = get(http, picture_url(base, channel, source), creds, guards).await?;
+/// `ResponseStatus` d'erreur d'appareil (`subStatusCode` `deviceError`, ou
+/// `statusCode` 3), quel que soit le statut HTTP. Relevé sur le
+/// DS-9616NI-ST pour les canaux dont il ne sait pas tirer d'image fixe.
+fn device_error(body: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&body[..body.len().min(4096)]);
+    head.contains("<ResponseStatus")
+        && (tag(&head, "subStatusCode").is_some_and(|s| s.eq_ignore_ascii_case("deviceError")) || tag(&head, "statusCode").as_deref() == Some("3"))
+}
+
+/// JPEG d'une réponse ; sinon `DeviceError` ou `NoPicture`.
+fn jpeg_of(status: u16, body: Vec<u8>) -> Result<Bytes, NvrError> {
     if status == 200 && body.starts_with(&[0xFF, 0xD8]) {
         return Ok(Bytes::from(body));
     }
+    if device_error(&body) {
+        return Err(NvrError::DeviceError);
+    }
     Err(NvrError::NoPicture)
+}
+
+/// Image fixe d'un canal par UNE requête sur `source`.
+pub async fn picture(http: &dyn CameraHttp, base: &str, creds: &Credentials, guards: &Guards, channel: u32, source: Source) -> Result<Bytes, NvrError> {
+    let (status, body) = get(http, picture_url(base, channel, source), creds, guards).await?;
+    jpeg_of(status, body)
+}
+
+/// Une caméra hors d'atteinte (garde, réseau, pas d'image) attend une
+/// minute avant l'essai suivant.
+pub const CAMERA_RETRY: Duration = Duration::from_secs(60);
+
+/// Image fixe d'une caméra, sur son port web, en HTTP (comme le cadrage,
+/// `mjpeg.rs`). Hikvision : l'image du flux principal, comme `mjpeg.rs` la
+/// demande quand `httpPreview` manque. Axis : l'image fixe VAPIX, une
+/// requête, plutôt qu'un flux MJPEG ouvert pour une image.
+fn camera_url(cam: &CameraAddr, api: Api) -> String {
+    let host = if cam.port == 80 { cam.ip.to_string() } else { format!("{}:{}", cam.ip, cam.port) };
+    let path = match api {
+        Api::Isapi => "/ISAPI/Streaming/channels/101/picture",
+        Api::Vapix => "/axis-cgi/jpg/image.cgi",
+    };
+    format!("http://{host}{path}")
+}
+
+/// Ce qu'on sait d'une caméra le temps d'une ouverture.
+#[derive(Default)]
+struct CamState {
+    /// Son client, créé au premier essai : une connexion, un défi Digest.
+    http: Option<Arc<dyn CameraHttp>>,
+    guards: Guards,
+    /// Un refus d'identifiants : plus jamais d'essai sur cette ouverture.
+    refused: bool,
+    /// Une requête en cours (une seule à la fois par caméra).
+    busy: bool,
+    retry_at: Option<Instant>,
+}
+
+/// Repli d'un enregistreur ouvert depuis un compte : l'image d'un canal
+/// prise sur sa caméra, avec les identifiants du COMPTE (jamais ceux de
+/// l'enregistreur), quand toutes les voies de l'enregistreur ont échoué.
+/// Vit autant que l'ouverture : un refus tient jusqu'à la suivante.
+pub struct Fallback {
+    creds: Credentials,
+    access: Arc<dyn CameraAccess>,
+    cameras: HashMap<u32, CameraAddr>,
+    state: Mutex<HashMap<CameraAddr, CamState>>,
+}
+
+/// Essai sur une caméra : parti, caméra occupée par un autre canal, ou à
+/// laisser (pause d'une minute, refus).
+enum Begin {
+    Go(CameraAddr, Arc<dyn CameraHttp>, Guards),
+    Busy,
+    Wait,
+}
+
+impl Fallback {
+    pub fn new(creds: Credentials, access: Arc<dyn CameraAccess>, cameras: HashMap<u32, CameraAddr>) -> Self {
+        Fallback { creds, access, cameras, state: Mutex::new(HashMap::new()) }
+    }
+
+    fn cams(&self) -> std::sync::MutexGuard<'_, HashMap<CameraAddr, CamState>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Langages à essayer sur la caméra du canal, marque inconnue : ISAPI
+    /// d'abord. Rien sans caméra connue ou après un refus.
+    fn apis(&self, channel: u32) -> Vec<Api> {
+        let Some(cam) = self.cameras.get(&channel) else { return Vec::new() };
+        if self.cams().get(cam).is_some_and(|s| s.refused) {
+            return Vec::new();
+        }
+        match cam.api {
+            Some(api) => vec![api],
+            None => vec![Api::Isapi, Api::Vapix],
+        }
+    }
+
+    fn begin(&self, channel: u32) -> Begin {
+        let Some(cam) = self.cameras.get(&channel) else { return Begin::Wait };
+        let mut cams = self.cams();
+        let s = cams.entry(cam.clone()).or_default();
+        if s.refused || s.retry_at.is_some_and(|t| t > Instant::now()) {
+            return Begin::Wait;
+        }
+        if s.busy {
+            return Begin::Busy;
+        }
+        s.busy = true;
+        let http = s.http.get_or_insert_with(|| self.access.http()).clone();
+        Begin::Go(cam.clone(), http, s.guards.clone())
+    }
+
+    fn end(&self, cam: &CameraAddr, r: Option<&Result<Bytes, NvrError>>) {
+        if let Some(s) = self.cams().get_mut(cam) {
+            s.busy = false;
+            match r {
+                None => {}
+                Some(Ok(_)) => s.retry_at = None,
+                Some(Err(NvrError::CameraRefused)) => s.refused = true,
+                Some(Err(_)) => s.retry_at = Some(Instant::now() + CAMERA_RETRY),
+            }
+        }
+    }
+}
+
+/// Libère la caméra même si l'essai est abandonné (suivi arrêté).
+struct Turn {
+    fallback: Arc<Fallback>,
+    cam: CameraAddr,
+    outcome: Option<Result<Bytes, NvrError>>,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.fallback.end(&self.cam, self.outcome.as_ref());
+    }
+}
+
+/// UNE image prise sur la caméra, garde de sous-réseau et anti-verrouillage
+/// d'abord (rien ne part s'ils refusent). Un 401 est un refus : noté pour
+/// l'anti-verrouillage partagé, et la caméra n'est plus essayée.
+async fn camera_picture(fallback: Arc<Fallback>, cam: CameraAddr, api: Api, http: Arc<dyn CameraHttp>, guards: Guards) -> Result<Bytes, NvrError> {
+    let mut turn = Turn { fallback: fallback.clone(), cam: cam.clone(), outcome: None };
+    let r = if !fallback.access.allowed(cam.ip).await {
+        Err(NetError::Unreachable("hors garde de sous-réseau".into()).into())
+    } else if !fallback.access.may_try(cam.ip) {
+        Err(NvrError::CameraRefused)
+    } else {
+        match get(http.as_ref(), camera_url(&cam, api), &fallback.creds, &guards).await {
+            Ok((status, body)) => jpeg_of(status, body),
+            Err(NvrError::Auth) => {
+                fallback.access.denied(cam.ip);
+                Err(NvrError::CameraRefused)
+            }
+            Err(NvrError::Locked) => Err(NvrError::CameraRefused),
+            Err(e) => Err(e),
+        }
+    };
+    turn.outcome = Some(match &r {
+        Ok(jpeg) => Ok(jpeg.clone()),
+        Err(NvrError::CameraRefused) => Err(NvrError::CameraRefused),
+        Err(_) => Err(NvrError::NoPicture),
+    });
+    r
+}
+
+/// Ce que le poste permet vers une caméra : garde de sous-réseau,
+/// anti-verrouillage partagé, client HTTP.
+#[async_trait]
+pub trait CameraAccess: Send + Sync {
+    /// Le mot de passe du compte peut-il partir vers `ip` (garde des commandes caméra) ?
+    async fn allowed(&self, ip: Ipv4Addr) -> bool;
+    /// Assez peu de refus récents sur cette caméra pour un essai.
+    fn may_try(&self, ip: Ipv4Addr) -> bool;
+    /// La caméra vient de refuser les identifiants.
+    fn denied(&self, ip: Ipv4Addr);
+    /// Un client neuf, gardé pour une seule caméra.
+    fn http(&self) -> Arc<dyn CameraHttp>;
 }
 
 /// Ce que la boucle remonte.
 #[derive(Debug)]
 pub enum Event {
-    Frame { channel: u32, jpeg: Bytes },
+    /// `direct` : image prise sur la caméra, pas sur l'enregistreur.
+    Frame { channel: u32, jpeg: Bytes, direct: bool },
     /// Pas d'image pour ce canal (l'enregistreur a répondu) ; les autres
     /// continuent.
     Failed { channel: u32, error: NvrError },
@@ -384,15 +632,27 @@ pub struct Target<'a> {
     pub creds: &'a Credentials,
     pub guards: &'a Guards,
     pub sources: &'a Mutex<HashMap<u32, Source>>,
+    /// Repli sur les caméras : `None` pour un enregistreur saisi sans compte.
+    pub fallback: Option<&'a Arc<Fallback>>,
 }
 
-/// Rafraîchit les images jusqu'à l'annulation (`Ok`), une requête à la fois.
-/// Mosaïque (`focus` absent) : les canaux non hors ligne tour à tour, une
-/// image toutes les `MOSAIC_GAP`. Agrandi : le seul canal `focus`, toutes les
-/// `FOCUS_EVERY`. Un canal sans image attend `NO_PICTURE_RETRY` et passe à
-/// la source suivante ; un échec réseau ne touche aucune vignette, il compte
-/// pour le disjoncteur, dont la pause suspend tout. Un refus
-/// d'authentification arrête tout (`Err`).
+/// Image demandée à une caméra : place du canal dans le suivi, source,
+/// départ, issue.
+type Asked = (usize, Source, Instant, Result<Bytes, NvrError>);
+
+/// Rafraîchit les images jusqu'à l'annulation (`Ok`), une requête à la fois
+/// vers l'enregistreur. Mosaïque (`focus` absent) : les canaux non hors
+/// ligne tour à tour, une image toutes les `MOSAIC_GAP`. Agrandi : le seul
+/// canal `focus`, toutes les `FOCUS_EVERY`. Un canal sans image attend
+/// `NO_PICTURE_RETRY` et passe à la source suivante ; un échec réseau ne
+/// touche aucune vignette, il compte pour le disjoncteur, dont la pause
+/// suspend tout. Un refus d'authentification arrête tout (`Err`).
+///
+/// Repli (`target.fallback`) : la caméra du canal vient après les voies de
+/// l'enregistreur, une source de plus dans la rotation. Sa requête part à
+/// côté (une à la fois par caméra) : une caméra muette ne retarde ni
+/// l'enregistreur ni les autres canaux, et ne compte pas pour son
+/// disjoncteur. Une caméra qui refuse n'est plus essayée.
 pub async fn watch(
     target: &Target<'_>,
     channels: &[Channel],
@@ -412,38 +672,104 @@ pub async fn watch(
     let period = gap * list.len() as u32;
     let start = Instant::now();
     let mut due: Vec<Instant> = (0..list.len()).map(|i| start + gap * i as u32).collect();
-    // Prochain essai de chaque canal dans `rotation`, tant qu'aucune source
-    // ne lui est connue ; `None` : pas encore essayé.
+    // Prochain essai de chaque canal dans ses sources, tant qu'aucune ne lui
+    // est connue ; `None` : pas encore essayé.
     let mut cursor: Vec<Option<usize>> = vec![None; list.len()];
-    // Source qui a marché en dernier ici, ou départ des canaux jamais
-    // essayés : un chemin refusé à l'un ne l'est sans doute pas qu'à lui.
-    let mut hint: Option<Source> = target.sources.lock().unwrap_or_else(|e| e.into_inner()).values().next().copied();
+    // Source de l'enregistreur qui a marché en dernier ici, ou départ des
+    // canaux jamais essayés : un chemin refusé à l'un ne l'est sans doute pas
+    // qu'à lui. Jamais une caméra : elle ne vaut que pour son canal.
+    let mut hint: Option<Source> = target.sources.lock().unwrap_or_else(|e| e.into_inner()).values().find(|s| !s.is_camera()).copied();
     let mut first_try = 0usize;
     let mut not_before = start;
+    // Images demandées aux caméras, en cours ; abandonnées à l'arrêt.
+    let mut asked: tokio::task::JoinSet<Asked> = tokio::task::JoinSet::new();
+    let mut waiting = vec![false; list.len()];
+    // Voies de l'enregistreur ratées d'affilée par canal : la caméra attend
+    // qu'elles l'aient toutes été, d'où que parte la rotation. Puis ses
+    // langages un par un (`spoken`), avant un nouveau tour de l'enregistreur.
+    let mut misses = vec![0usize; list.len()];
+    let mut spoken = vec![0usize; list.len()];
+    let mut announced = false;
     loop {
-        if let Some(retry_in) = target.guards.breaker.paused_for() {
+        let paused = target.guards.breaker.paused_for();
+        if let Some(retry_in) = paused
+            && !announced
+        {
+            announced = true;
             on_event(Event::Paused { retry_in });
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Ok(()),
-                _ = tokio::time::sleep(retry_in) => continue,
-            }
         }
-        let i = (0..list.len()).min_by_key(|&i| due[i]).unwrap_or(0);
+        announced &= paused.is_some();
+        let next = (0..list.len()).filter(|&i| !waiting[i]).min_by_key(|&i| due[i]);
+        let wake = match (paused, next) {
+            (Some(left), _) => Instant::now() + left,
+            (None, Some(i)) => due[i].max(not_before),
+            (None, None) => Instant::now() + NO_PICTURE_RETRY,
+        };
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
-            _ = tokio::time::sleep_until(due[i].max(not_before)) => {}
+            Some(done) = asked.join_next(), if !asked.is_empty() => {
+                let Ok((i, source, started, r)) = done else { continue };
+                waiting[i] = false;
+                let ch = list[i];
+                match r {
+                    Ok(jpeg) => {
+                        target.sources.lock().unwrap_or_else(|e| e.into_inner()).insert(ch.id, source);
+                        due[i] = started + period;
+                        on_event(Event::Frame { channel: ch.id, jpeg, direct: true });
+                    }
+                    Err(error) => {
+                        target.sources.lock().unwrap_or_else(|e| e.into_inner()).remove(&ch.id);
+                        spoken[i] += 1;
+                        let apis = target.fallback.map_or(0, |fb| fb.apis(ch.id).len());
+                        if apis == 0 || spoken[i].is_multiple_of(apis) {
+                            misses[i] = 0;
+                        }
+                        due[i] = Instant::now() + NO_PICTURE_RETRY;
+                        let error = if matches!(error, NvrError::CameraRefused) { error } else { NvrError::NoPicture };
+                        on_event(Event::Failed { channel: ch.id, error });
+                    }
+                }
+                continue;
+            }
+            _ = tokio::time::sleep_until(wake) => {}
         }
+        let (None, Some(i)) = (paused, next) else { continue };
         let ch = list[i];
-        let options = rotation(ch.kind);
+        let recorder = rotation(ch.kind);
+        let apis = target.fallback.map_or_else(Vec::new, |fb| fb.apis(ch.id));
         let known = target.sources.lock().unwrap_or_else(|e| e.into_inner()).get(&ch.id).copied();
-        let k = match (known, cursor[i]) {
-            (Some(s), _) => options.iter().position(|o| *o == s).unwrap_or(0),
-            (None, Some(k)) => k % options.len(),
-            (None, None) => hint.and_then(|h| options.iter().position(|o| *o == h)).unwrap_or(first_try % options.len()),
+        let camera = match known {
+            Some(Source { via: Via::Camera(api), .. }) if apis.contains(&api) => Some(api),
+            _ if misses[i] >= recorder.len() && !apis.is_empty() => Some(apis[spoken[i] % apis.len()]),
+            _ => None,
         };
-        let source = options[k];
+        if let (Some(api), Some(fb)) = (camera, target.fallback) {
+            match fb.begin(ch.id) {
+                Begin::Go(cam, http, guards) => {
+                    waiting[i] = true;
+                    let started = Instant::now();
+                    let source = Source { via: Via::Camera(api), sub: false };
+                    let fb = fb.clone();
+                    asked.spawn(async move { (i, source, started, camera_picture(fb, cam, api, http, guards).await) });
+                }
+                // Même caméra qu'un autre canal, déjà en cours : un peu plus tard.
+                Begin::Busy => due[i] = Instant::now() + gap,
+                // Caméra en pause ou qui a refusé : retour à l'enregistreur, tout de suite.
+                Begin::Wait => {
+                    target.sources.lock().unwrap_or_else(|e| e.into_inner()).remove(&ch.id);
+                    misses[i] = 0;
+                }
+            }
+            continue;
+        }
+        let known = known.filter(|s| !s.is_camera());
+        let k = match (known, cursor[i]) {
+            (Some(s), _) => recorder.iter().position(|o| *o == s).unwrap_or(0),
+            (None, Some(k)) => k % recorder.len(),
+            (None, None) => hint.and_then(|h| recorder.iter().position(|o| *o == h)).unwrap_or(first_try % recorder.len()),
+        };
+        let source = recorder[k];
         let started = Instant::now();
         not_before = started + gap;
         let r = tokio::select! {
@@ -455,8 +781,9 @@ pub async fn watch(
             Ok(jpeg) => {
                 target.sources.lock().unwrap_or_else(|e| e.into_inner()).insert(ch.id, source);
                 hint = Some(source);
+                misses[i] = 0;
                 due[i] = started + period;
-                on_event(Event::Frame { channel: ch.id, jpeg });
+                on_event(Event::Frame { channel: ch.id, jpeg, direct: false });
             }
             Err(e @ (NvrError::Auth | NvrError::Locked)) => return Err(e),
             // Disjoncteur ouvert entre-temps : le canal garde son tour.
@@ -465,6 +792,7 @@ pub async fn watch(
             Err(error) => {
                 target.sources.lock().unwrap_or_else(|e| e.into_inner()).remove(&ch.id);
                 cursor[i] = Some(k + 1);
+                misses[i] += 1;
                 if hint.is_none() && known.is_none() {
                     first_try = first_try.max(k + 1);
                 }
@@ -716,11 +1044,19 @@ mod tests {
         now: AtomicUsize,
         max: AtomicUsize,
         urls: Mutex<Vec<(Instant, String)>>,
+        logins: Mutex<Vec<Option<String>>>,
     }
 
     impl Recorder {
         fn new(delay: Duration, reply: impl Fn(&str, Instant) -> Reply + Send + Sync + 'static) -> Arc<Self> {
-            Arc::new(Recorder { delay, reply: Box::new(reply), now: AtomicUsize::new(0), max: AtomicUsize::new(0), urls: Mutex::new(Vec::new()) })
+            Arc::new(Recorder {
+                delay,
+                reply: Box::new(reply),
+                now: AtomicUsize::new(0),
+                max: AtomicUsize::new(0),
+                urls: Mutex::new(Vec::new()),
+                logins: Mutex::new(Vec::new()),
+            })
         }
         fn images(delay: Duration) -> Arc<Self> {
             Self::new(delay, |_, _| Ok((200, jpeg())))
@@ -738,10 +1074,11 @@ mod tests {
 
     #[async_trait]
     impl CameraHttp for Recorder {
-        async fn send(&self, req: HttpRequest, _: Option<&Credentials>) -> Result<HttpResponse, NetError> {
+        async fn send(&self, req: HttpRequest, creds: Option<&Credentials>) -> Result<HttpResponse, NetError> {
             assert_eq!(req.method, Method::Get);
             let t = Instant::now();
             self.urls.lock().unwrap().push((t, req.url.clone()));
+            self.logins.lock().unwrap().push(creds.map(|c| c.login.clone()));
             let n = self.now.fetch_add(1, Ordering::SeqCst) + 1;
             self.max.fetch_max(n, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
@@ -760,9 +1097,20 @@ mod tests {
 
     /// Fait tourner `watch` `secs` secondes de temps virtuel ; rend les événements.
     async fn run_with(http: &dyn CameraHttp, g: &Guards, channels: &[Channel], focus: Option<u32>, secs: u64) -> (Result<(), NvrError>, Vec<(Instant, Event)>) {
+        run_full(http, g, None, channels, focus, secs).await
+    }
+
+    async fn run_full(
+        http: &dyn CameraHttp,
+        g: &Guards,
+        fallback: Option<&Arc<Fallback>>,
+        channels: &[Channel],
+        focus: Option<u32>,
+        secs: u64,
+    ) -> (Result<(), NvrError>, Vec<(Instant, Event)>) {
         let creds = creds();
         let sources = Mutex::new(HashMap::new());
-        let target = Target { http, base: BASE, creds: &creds, guards: g, sources: &sources };
+        let target = Target { http, base: BASE, creds: &creds, guards: g, sources: &sources, fallback };
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
         tokio::spawn(async move {
@@ -961,5 +1309,275 @@ mod tests {
         let http = FakeHttp::new();
         let (r, events) = run(&http, &[ip(1, Some(false))], None, 30).await;
         assert!(r.is_ok() && events.is_empty() && http.requests().is_empty());
+    }
+
+    const DEVICE_ERROR: &str = r#"<ResponseStatus xmlns="urn:psialliance-org" version="1.0"><requestURL>/ISAPI/Streaming/channels/202/picture</requestURL><statusCode>3</statusCode><statusString>Device Error</statusString><subStatusCode>deviceError</subStatusCode></ResponseStatus>"#;
+
+    /// Canaux et caméras, variantes de balises comprises (`adminProtocol` des
+    /// vieux firmwares, nom d'hôte, adresse vide).
+    const CAMERAS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<InputProxyChannelList version="1.0" xmlns="http://www.hikvision.com/ver10/XMLSchema">
+<InputProxyChannel version="1.0"><id>1</id><name>A</name><sourceInputPortDescriptor>
+<proxyProtocol>HIKVISION</proxyProtocol><addressingFormatType>ipaddress</addressingFormatType><ipAddress>192.0.2.101</ipAddress>
+<managePortNo>8000</managePortNo><srcInputPort>1</srcInputPort><userName>admin</userName><streamType>auto</streamType>
+</sourceInputPortDescriptor></InputProxyChannel>
+<InputProxyChannel version="1.0"><id>2</id><sourceInputPortDescriptor>
+<adminProtocol>ONVIF</adminProtocol><ipAddress> 192.0.2.102 </ipAddress><managePortNo>8080</managePortNo>
+</sourceInputPortDescriptor></InputProxyChannel>
+<InputProxyChannel version="1.0"><id>3</id><sourceInputPortDescriptor>
+<proxyProtocol>axis</proxyProtocol><ipAddress>192.0.2.103</ipAddress><managePortNo>80</managePortNo>
+</sourceInputPortDescriptor></InputProxyChannel>
+<InputProxyChannel version="1.0"><id>4</id><sourceInputPortDescriptor>
+<proxyProtocol>HIKVISION</proxyProtocol><addressingFormatType>hostname</addressingFormatType><hostName>cam4.example</hostName>
+</sourceInputPortDescriptor></InputProxyChannel>
+<InputProxyChannel version="1.0"><id>5</id><sourceInputPortDescriptor>
+<proxyProtocol>HIKVISION</proxyProtocol><ipAddress>0.0.0.0</ipAddress>
+</sourceInputPortDescriptor></InputProxyChannel>
+<InputProxyChannel version="1.0"><id>6</id></InputProxyChannel>
+</InputProxyChannelList>"#;
+
+    #[tokio::test]
+    async fn listing_reads_the_camera_behind_each_ip_channel() {
+        let http = FakeHttp::new()
+            .on(Method::Get, "/ISAPI/System/deviceInfo", 200, DEVICE_INFO)
+            .on(Method::Get, "/ISAPI/ContentMgmt/InputProxy/channels/status", 404, "")
+            .on(Method::Get, "/ISAPI/ContentMgmt/InputProxy/channels", 200, CAMERAS)
+            .on(Method::Get, "/ISAPI/System/Video/inputs/channels", 404, "");
+        let l = list(&http, BASE, &creds(), &guards()).await.unwrap();
+        assert_eq!(l.channels.len(), 6);
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        // HIKVISION : `managePortNo` est le port SDK (8000), l'image passe par le port web.
+        assert_eq!(l.cameras.get(&1), Some(&CameraAddr { ip: ip("192.0.2.101"), port: 80, api: Some(Api::Isapi) }));
+        assert_eq!(l.cameras.get(&2), Some(&CameraAddr { ip: ip("192.0.2.102"), port: 8080, api: None }));
+        assert_eq!(l.cameras.get(&3), Some(&CameraAddr { ip: ip("192.0.2.103"), port: 80, api: Some(Api::Vapix) }));
+        assert_eq!(l.cameras.len(), 3);
+        // Aucune requête de plus, et l'adresse des caméras ne part pas au front.
+        assert_eq!(http.requests().len(), 4);
+        let json = serde_json::to_string(&l).unwrap();
+        assert!(!json.contains("192.0.2.10"), "{json}");
+    }
+
+    #[tokio::test]
+    async fn device_error_is_an_answer_whatever_the_status() {
+        let g = guards();
+        let s = Source { via: Via::Streaming, sub: true };
+        for status in [200, 400, 403, 500, 503] {
+            let http = FakeHttp::new().on(Method::Get, "/ISAPI/", status, DEVICE_ERROR);
+            assert!(matches!(picture(&http, BASE, &creds(), &g, 2, s).await, Err(NvrError::DeviceError)), "{status}");
+        }
+        assert_eq!(g.breaker.paused_for(), None);
+        let http = FakeHttp::new().on(Method::Get, "/ISAPI/", 500, "<html>erreur</html>");
+        assert!(matches!(picture(&http, BASE, &creds(), &g, 2, s).await, Err(NvrError::NoPicture)));
+    }
+
+    /// Le compte du site : identifiants des caméras, distincts de ceux de l'enregistreur.
+    fn account() -> Credentials {
+        Credentials { login: "compte".into(), password: Secret::new("y".into()) }
+    }
+
+    struct Access {
+        http: Arc<Recorder>,
+        allowed: bool,
+        may: bool,
+        denied: Mutex<Vec<Ipv4Addr>>,
+    }
+
+    #[async_trait]
+    impl CameraAccess for Access {
+        async fn allowed(&self, _: Ipv4Addr) -> bool {
+            self.allowed
+        }
+        fn may_try(&self, _: Ipv4Addr) -> bool {
+            self.may
+        }
+        fn denied(&self, ip: Ipv4Addr) {
+            self.denied.lock().unwrap().push(ip);
+        }
+        fn http(&self) -> Arc<dyn CameraHttp> {
+            self.http.clone()
+        }
+    }
+
+    fn access(camera: Arc<Recorder>) -> Access {
+        Access { http: camera, allowed: true, may: true, denied: Mutex::new(Vec::new()) }
+    }
+
+    fn cam(last: u8) -> CameraAddr {
+        CameraAddr { ip: Ipv4Addr::new(192, 0, 2, last), port: 80, api: Some(Api::Isapi) }
+    }
+
+    fn fallback(a: Access, cameras: &[(u32, CameraAddr)]) -> (Arc<Fallback>, Arc<Access>) {
+        let a = Arc::new(a);
+        let fb = Fallback::new(account(), a.clone(), cameras.iter().cloned().collect());
+        (Arc::new(fb), a)
+    }
+
+    /// Enregistreur dont le canal 2 ne sait pas faire d'image, les autres oui.
+    fn recorder_failing_channel_2() -> Arc<Recorder> {
+        Recorder::new(Duration::from_millis(100), |u, _| {
+            if u.contains("/channels/2") { Ok((500, DEVICE_ERROR.into())) } else { Ok((200, jpeg())) }
+        })
+    }
+
+    fn frames(events: &[(Instant, Event)], channel: u32, from_camera: bool) -> usize {
+        events.iter().filter(|(_, e)| matches!(e, Event::Frame { channel: c, direct, .. } if *c == channel && *direct == from_camera)).count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_camera_is_asked_only_once_every_recorder_path_failed() {
+        let nvr = recorder_failing_channel_2();
+        let camera = Recorder::images(Duration::from_millis(100));
+        let (fb, _) = fallback(access(camera.clone()), &[(2, cam(102)), (3, cam(103))]);
+        let channels = [ip(1, Some(true)), ip(2, Some(true)), ip(3, Some(true))];
+        let (r, events) = run_full(nvr.as_ref(), &guards(), Some(&fb), &channels, None, 400).await;
+        assert!(r.is_ok());
+        // Les quatre voies de l'enregistreur d'abord, une par minute, puis plus rien sur lui pour ce canal.
+        let nvr2 = nvr.times("/channels/2");
+        assert_eq!(nvr2.len(), 4);
+        let cam_urls = camera.all();
+        assert!(cam_urls.iter().all(|(_, u)| u == "http://192.0.2.102/ISAPI/Streaming/channels/101/picture"), "{cam_urls:?}");
+        assert!(cam_urls[0].0 > nvr2[3], "caméra demandée avant la dernière voie de l'enregistreur");
+        // Puis l'image vient de la caméra, au rythme du tour (3 canaux : 3,75 s), une requête à la fois.
+        let t: Vec<Instant> = cam_urls.iter().map(|(t, _)| *t).collect();
+        assert!(t.len() > 30, "{}", t.len());
+        assert!(gaps(&t).iter().all(|g| *g >= MOSAIC_GAP * 3), "{:?}", gaps(&t));
+        assert_eq!(camera.max.load(Ordering::SeqCst), 1);
+        assert_eq!(frames(&events, 2, true), t.len());
+        assert_eq!(frames(&events, 2, false), 0);
+        assert!(frames(&events, 1, false) > 50 && frames(&events, 1, true) == 0);
+        // Identifiants du compte vers la caméra, ceux de l'enregistreur vers lui seul.
+        assert!(camera.logins.lock().unwrap().iter().all(|l| l.as_deref() == Some("compte")));
+        assert!(nvr.logins.lock().unwrap().iter().all(|l| l.as_deref() == Some("admin")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_four_recorder_paths_come_first_even_when_the_rotation_starts_elsewhere() {
+        // StreamingProxy refusé partout : le canal 3 commence par `Streaming`,
+        // appris des autres canaux, et doit quand même essayer les quatre voies.
+        let nvr = Recorder::new(Duration::from_millis(100), |u, _| {
+            if u.contains("/channels/3") { Ok((500, DEVICE_ERROR.into())) }
+            else if u.contains("StreamingProxy") { Ok((403, vec![])) }
+            else { Ok((200, jpeg())) }
+        });
+        let camera = Recorder::images(Duration::from_millis(100));
+        let (fb, _) = fallback(access(camera.clone()), &[(3, cam(103))]);
+        let channels = [ip(1, Some(true)), ip(2, Some(true)), ip(3, Some(true))];
+        let _ = run_full(nvr.as_ref(), &guards(), Some(&fb), &channels, None, 400).await;
+        let first = camera.all()[0].0;
+        let mut before: Vec<String> = nvr.all().into_iter().filter(|(t, u)| *t < first && u.contains("/channels/3")).map(|(_, u)| u).collect();
+        before.sort();
+        before.dedup();
+        assert_eq!(before.len(), 4, "{before:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_single_refusal_stops_every_try_on_that_camera() {
+        let camera = Recorder::new(Duration::from_millis(100), |_, _| Ok((401, vec![])));
+        // Deux canaux sur la même caméra : un seul refus en tout.
+        let (fb, a) = fallback(access(camera.clone()), &[(2, cam(102)), (3, cam(102))]);
+        let nvr3 = Recorder::new(Duration::from_millis(100), |u, _| {
+            if u.contains("/channels/2") || u.contains("/channels/3") { Ok((500, DEVICE_ERROR.into())) } else { Ok((200, jpeg())) }
+        });
+        let channels = [ip(1, Some(true)), ip(2, Some(true)), ip(3, Some(true))];
+        let (r, events) = run_full(nvr3.as_ref(), &guards(), Some(&fb), &channels, None, 1800).await;
+        assert!(r.is_ok(), "un refus de caméra n'arrête pas la mosaïque");
+        assert_eq!(camera.all().len(), 1);
+        assert_eq!(*a.denied.lock().unwrap(), vec![Ipv4Addr::new(192, 0, 2, 102)]);
+        assert!(events.iter().any(|(_, e)| matches!(e, Event::Failed { error: NvrError::CameraRefused, .. })));
+        // Un autre suivi (agrandi) sur la même ouverture : toujours rien.
+        let _ = run_full(nvr3.as_ref(), &guards(), Some(&fb), &channels, Some(2), 600).await;
+        assert_eq!(camera.all().len(), 1);
+        // L'enregistreur continue d'être essayé pour ces canaux, à son rythme.
+        assert!(nvr3.count("/channels/2") > 10);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_camera_out_of_reach_is_retried_once_a_minute_and_slows_nobody() {
+        let nvr = recorder_failing_channel_2();
+        // Ne répond pas : 5 s avant l'échec.
+        let camera = Recorder::new(Duration::from_secs(5), |_, _| Err(|| NetError::Timeout));
+        let (fb, _) = fallback(access(camera.clone()), &[(2, cam(102))]);
+        let channels = [ip(1, Some(true)), ip(2, Some(true)), ip(3, Some(true)), ip(4, Some(true))];
+        let g = guards();
+        let (r, events) = run_full(nvr.as_ref(), &g, Some(&fb), &channels, None, 900).await;
+        assert!(r.is_ok());
+        let t: Vec<Instant> = camera.all().iter().map(|(t, _)| *t).collect();
+        assert!(!t.is_empty());
+        assert!(gaps(&t).iter().all(|g| *g >= Duration::from_secs(60)), "{:?}", gaps(&t));
+        // Les autres canaux gardent leur rythme (4 canaux : 5 s), et l'enregistreur n'est pas mis en pause.
+        for c in [1, 3, 4] {
+            let t = nvr.times(&format!("/channels/{c}01/"));
+            assert!(gaps(&t).iter().all(|g| *g <= Duration::from_millis(5300)), "canal {c} : {:?}", gaps(&t));
+        }
+        assert_eq!(g.breaker.paused_for(), None);
+        assert!(!events.iter().any(|(_, e)| matches!(e, Event::Paused { .. })));
+        assert!(events.iter().any(|(_, e)| matches!(e, Event::Failed { channel: 2, error: NvrError::NoPicture })));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_camera_out_of_reach_waits_a_minute_whichever_channel_asks() {
+        // Deux canaux sur la même caméra muette (encodeur multivoie, doublon) :
+        // la minute vaut pour la caméra, pas pour le canal.
+        let nvr = Recorder::new(Duration::from_millis(100), |u, _| {
+            if u.contains("/channels/2") || u.contains("/channels/3") { Ok((500, DEVICE_ERROR.into())) } else { Ok((200, jpeg())) }
+        });
+        let camera = Recorder::new(Duration::from_millis(200), |_, _| Err(|| NetError::Unreachable("x".into())));
+        let (fb, _) = fallback(access(camera.clone()), &[(2, cam(102)), (3, cam(102))]);
+        let channels = [ip(1, Some(true)), ip(2, Some(true)), ip(3, Some(true))];
+        let _ = run_full(nvr.as_ref(), &guards(), Some(&fb), &channels, None, 1200).await;
+        let t: Vec<Instant> = camera.all().iter().map(|(t, _)| *t).collect();
+        assert!(t.len() >= 2, "{}", t.len());
+        assert!(gaps(&t).iter().all(|g| *g >= CAMERA_RETRY), "{:?}", gaps(&t));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_camera_the_guard_refuses_gets_no_request() {
+        let nvr = recorder_failing_channel_2();
+        let camera = Recorder::images(Duration::from_millis(100));
+        let (fb, _) = fallback(Access { allowed: false, ..access(camera.clone()) }, &[(2, cam(102))]);
+        let (_, events) = run_full(nvr.as_ref(), &guards(), Some(&fb), &[ip(1, Some(true)), ip(2, Some(true))], None, 900).await;
+        assert!(camera.all().is_empty());
+        assert!(events.iter().any(|(_, e)| matches!(e, Event::Failed { channel: 2, .. })));
+        assert_eq!(frames(&events, 2, true), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_camera_already_refused_elsewhere_is_not_tried() {
+        let nvr = recorder_failing_channel_2();
+        let camera = Recorder::images(Duration::from_millis(100));
+        let (fb, a) = fallback(Access { may: false, ..access(camera.clone()) }, &[(2, cam(102))]);
+        let (_, events) = run_full(nvr.as_ref(), &guards(), Some(&fb), &[ip(1, Some(true)), ip(2, Some(true))], None, 900).await;
+        assert!(camera.all().is_empty());
+        assert!(a.denied.lock().unwrap().is_empty());
+        assert!(events.iter().any(|(_, e)| matches!(e, Event::Failed { channel: 2, error: NvrError::CameraRefused })));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn focus_on_a_camera_channel_is_one_image_a_second_at_most() {
+        let nvr = recorder_failing_channel_2();
+        let camera = Recorder::images(Duration::from_millis(100));
+        let (fb, _) = fallback(access(camera.clone()), &[(2, cam(102))]);
+        let (_, events) = run_full(nvr.as_ref(), &guards(), Some(&fb), &[ip(1, Some(true)), ip(2, Some(true))], Some(2), 300).await;
+        let t: Vec<Instant> = camera.all().iter().map(|(t, _)| *t).collect();
+        assert!(t.len() > 30, "{}", t.len());
+        assert!(gaps(&t).iter().all(|g| *g >= FOCUS_EVERY), "{:?}", gaps(&t));
+        assert_eq!(nvr.count("/channels/1"), 0);
+        assert!(frames(&events, 2, true) > 30);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_brand_gets_isapi_first_then_vapix() {
+        let nvr = recorder_failing_channel_2();
+        let camera = Recorder::new(Duration::from_millis(100), |u, _| {
+            if u.contains("/axis-cgi/jpg/image.cgi") { Ok((200, jpeg())) } else { Ok((404, vec![])) }
+        });
+        let onvif = CameraAddr { ip: Ipv4Addr::new(192, 0, 2, 102), port: 8080, api: None };
+        let (fb, _) = fallback(access(camera.clone()), &[(2, onvif)]);
+        let (_, events) = run_full(nvr.as_ref(), &guards(), Some(&fb), &[ip(1, Some(true)), ip(2, Some(true))], None, 600).await;
+        let urls: Vec<String> = camera.all().into_iter().map(|(_, u)| u).collect();
+        assert_eq!(urls[0], "http://192.0.2.102:8080/ISAPI/Streaming/channels/101/picture");
+        assert_eq!(urls[1], "http://192.0.2.102:8080/axis-cgi/jpg/image.cgi");
+        assert!(urls[2..].iter().all(|u| u.ends_with("/axis-cgi/jpg/image.cgi")), "{urls:?}");
+        assert!(frames(&events, 2, true) > 10);
     }
 }

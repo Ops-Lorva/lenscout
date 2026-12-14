@@ -117,6 +117,15 @@ class Nvr:
         self.no_proxy_picture = args.no_proxy_picture
         self.no_image = {int(x) for x in args.no_image.split(",") if x.strip()}
         self.sub_only = {int(x) for x in args.sub_only.split(",") if x.strip()}
+        self.device_error = {int(x) for x in args.device_error.split(",") if x.strip()}
+        # Caméra de chaque canal : (adresse, port de gestion, protocole) ;
+        # défaut : 192.0.2.(100+N), Hikvision, port SDK 8000.
+        self.cameras = {}
+        for spec in args.camera:
+            ch, _, rest = spec.partition("=")
+            addr, _, proto = rest.partition("/")
+            host, _, port = addr.partition(":")
+            self.cameras[int(ch)] = (host, int(port or 8000), (proto or "HIKVISION").upper())
         self.nonce_ttl = args.nonce_ttl
         self.outage_at = args.outage_at
         self.outage_for = args.outage_for
@@ -231,11 +240,13 @@ class Handler(BaseHTTPRequestHandler):
                             f"<firmwareVersion>V3.4.3</firmwareVersion><deviceType>NVR</deviceType>\n</DeviceInfo>\n")
             return "200 deviceInfo"
         if path == "/ISAPI/ContentMgmt/InputProxy/channels":
+            def camera(i):
+                host, port, proto = nvr.cameras.get(i, (f"192.0.2.{100 + i}", 8000, "HIKVISION"))
+                return (f"<sourceInputPortDescriptor><proxyProtocol>{proto}</proxyProtocol><addressingFormatType>ipaddress</addressingFormatType>"
+                        f"<ipAddress>{host}</ipAddress><managePortNo>{port}</managePortNo><srcInputPort>1</srcInputPort>"
+                        f"<userName>admin</userName><streamType>auto</streamType></sourceInputPortDescriptor>")
             items = "".join(
-                f"<InputProxyChannel {NS}><id>{i}</id><name>{NAMES[(i - 1) % len(NAMES)]}</name>"
-                f"<sourceInputPortDescriptor><proxyProtocol>HIKVISION</proxyProtocol><addressingFormatType>ipaddress</addressingFormatType>"
-                f"<ipAddress>192.0.2.{100 + i}</ipAddress><managePortNo>8000</managePortNo><srcInputPort>1</srcInputPort>"
-                f"<userName>admin</userName><streamType>auto</streamType></sourceInputPortDescriptor></InputProxyChannel>"
+                f"<InputProxyChannel {NS}><id>{i}</id><name>{NAMES[(i - 1) % len(NAMES)]}</name>{camera(i)}</InputProxyChannel>"
                 for i in range(1, nvr.channels + 1))
             self._send(200, f'<?xml version="1.0" encoding="UTF-8"?>\n<InputProxyChannelList {NS}>{items}</InputProxyChannelList>\n')
             return "200 canaux"
@@ -256,6 +267,12 @@ class Handler(BaseHTTPRequestHandler):
             if not 1 <= ch <= nvr.channels or kind not in (1, 2) or ch in nvr.offline or ch in nvr.no_image:
                 self._send(404, "")
                 return "404 image"
+            if ch in nvr.device_error:
+                # Comme le vrai V3.4.3 sur certaines caméras récentes : il ne sait pas en tirer une image fixe.
+                self._send(500, '<ResponseStatus xmlns="urn:psialliance-org" version="1.0">'
+                                f"<requestURL>{path}</requestURL><statusCode>3</statusCode><statusString>Device Error</statusString>"
+                                "<subStatusCode>deviceError</subStatusCode></ResponseStatus>")
+                return "500 deviceError"
             if ch in nvr.sub_only and kind == 1:
                 # Caméra trop récente pour l'enregistreur : pas d'image du flux principal.
                 self._send(500, "")
@@ -296,6 +313,9 @@ def main():
     p.add_argument("--no-proxy-picture", action="store_true", help="403 sur StreamingProxy : force le repli")
     p.add_argument("--no-image", default="", help="canaux en ligne sans image (404), ex. 14,15,16")
     p.add_argument("--sub-only", default="", help="canaux sans image du flux principal (500), secondaire seulement, ex. 15")
+    p.add_argument("--device-error", default="", help="canaux dont l'image rend ResponseStatus deviceError (500), ex. 14,15")
+    p.add_argument("--camera", action="append", default=[], metavar="N=IP[:PORT][/PROTO]",
+                   help="caméra annoncée pour le canal N (défaut 192.0.2.(100+N):8000/HIKVISION), répétable")
     p.add_argument("--nonce-ttl", type=float, default=0, help="durée de vie d'un nonce Digest (s, 0 : illimitée)")
     p.add_argument("--stats", type=float, default=10, help="période des lignes STATS (s)")
     p.add_argument("--outage-at", type=float, default=None, help="panne : début, en s après le lancement")
