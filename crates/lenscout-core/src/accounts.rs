@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::recorders::{self, Recorder, RecorderIn};
 use crate::seal;
 use crate::site_survey::device::{DeviceKind, SeenDevice};
 use crate::secret::Secret;
@@ -712,6 +713,11 @@ pub enum AccountError {
     // Une adresse ou une plage `a.b.c.d-a.b.c.e` illisible, ou à l'envers.
     #[error("IP exclues illisibles")]
     InvalidExclusions,
+    // Adresse d'un enregistreur : `hôte[:port]` seulement (voir `recorders::parse_address`).
+    #[error("adresse illisible")]
+    BadAddress,
+    #[error("nom d'enregistreur déjà utilisé")]
+    DuplicateRecorder,
 }
 
 #[derive(Clone)]
@@ -727,6 +733,8 @@ struct Entry {
     surveyed_at: Option<u64>,
     // Adresses réservées à la main (voir `ReservedIp`), rangées par adresse.
     reservations: Vec<ReservedIp>,
+    // Enregistreurs (NVR) du compte, identifiant et mot de passe scellés.
+    recorders: Vec<recorders::Stored>,
 }
 
 pub struct AccountBook {
@@ -834,6 +842,7 @@ struct Imported {
     gateway_dropped: bool,
     cameras: Vec<KnownCamera>,
     reservations: Vec<ReservedIp>,
+    recorders: Vec<recorders::Stored>,
 }
 
 /// Écriture atomique d'un fichier lisible par l'utilisateur seul (0600 sous
@@ -907,6 +916,7 @@ fn parse_import(data: &str) -> Result<Vec<Imported>, AccountError> {
             gateway_dropped,
             cameras: read_cameras(a),
             reservations: read_reservations(a),
+            recorders: recorders::read_json(a),
         });
     }
     Ok(out)
@@ -971,6 +981,7 @@ impl AccountBook {
                     devices: Vec::new(),
                     surveyed_at: None,
                     reservations: Vec::new(),
+                    recorders: Vec::new(),
                 })
                 .collect();
             return Ok(book);
@@ -1006,6 +1017,7 @@ impl AccountBook {
                 devices: read_devices(a),
                 surveyed_at: a.get("surveyed_at").and_then(serde_json::Value::as_u64),
                 reservations: read_reservations(a),
+                recorders: recorders::read_json(a),
             };
             book.entries.push(entry);
         }
@@ -1061,6 +1073,18 @@ impl AccountBook {
         password: Secret,
         net: AccountNetwork,
     ) -> Result<Account, AccountError> {
+        self.create_full(name, login, password, net, Vec::new())
+    }
+
+    /// `create` avec les enregistreurs de la fiche ; tout ou rien.
+    pub fn create_full(
+        &mut self,
+        name: &str,
+        login: &str,
+        password: Secret,
+        net: AccountNetwork,
+        recorder_list: Vec<RecorderIn>,
+    ) -> Result<Account, AccountError> {
         let (name, login) = (name.trim(), login.trim());
         if name.is_empty() || login.is_empty() || password.expose().is_empty() {
             return Err(AccountError::EmptyField);
@@ -1069,6 +1093,7 @@ impl AccountBook {
             return Err(AccountError::DuplicateName);
         }
         let net = net.validated()?;
+        let recorder_list = recorders::resolve(&[], recorder_list)?;
         let account = Account {
             id: uuid::Uuid::new_v4().to_string(),
             name: name.to_string(),
@@ -1083,6 +1108,7 @@ impl AccountBook {
             devices: Vec::new(),
             surveyed_at: None,
             reservations: Vec::new(),
+            recorders: recorder_list,
         });
         self.write(&next)?;
         self.entries = next;
@@ -1096,6 +1122,20 @@ impl AccountBook {
         login: &str,
         password: Option<Secret>,
         net: AccountNetwork,
+    ) -> Result<Account, AccountError> {
+        self.update_full(id, name, login, password, net, None)
+    }
+
+    /// `update` avec la liste des enregistreurs de la fiche (`None` : ceux du
+    /// carnet restent) ; tout ou rien.
+    pub fn update_full(
+        &mut self,
+        id: &str,
+        name: &str,
+        login: &str,
+        password: Option<Secret>,
+        net: AccountNetwork,
+        recorder_list: Option<Vec<RecorderIn>>,
     ) -> Result<Account, AccountError> {
         let (name, login) = (name.trim(), login.trim());
         let index = self.index_of(id)?;
@@ -1114,6 +1154,7 @@ impl AccountBook {
             return Err(AccountError::SecretMissing);
         }
         let net = net.validated()?;
+        let recorder_list = recorder_list.map(|l| recorders::resolve(&self.entries[index].recorders, l)).transpose()?;
         let account = Account {
             id: id.to_string(),
             name: name.to_string(),
@@ -1124,6 +1165,9 @@ impl AccountBook {
         next[index].account = account.clone();
         if password.is_some() {
             next[index].password = password;
+        }
+        if let Some(list) = recorder_list {
+            next[index].recorders = list;
         }
         self.write(&next)?;
         self.entries = next;
@@ -1174,6 +1218,10 @@ impl AccountBook {
                 // Décision de l'installateur, comme les exclusions : elle voyage.
                 if !e.reservations.is_empty() {
                     a["reserved"] = serde_json::to_value(&e.reservations).expect("json");
+                }
+                // Les enregistreurs suivent le compte, scellés, sans leurs ids.
+                if !e.recorders.is_empty() {
+                    a["recorders"] = recorders::to_json(&e.recorders, false);
                 }
                 a
             })
@@ -1229,6 +1277,7 @@ impl AccountBook {
                 devices: Vec::new(),
                 surveyed_at: None,
                 reservations: imp.reservations,
+                recorders: imp.recorders,
             };
             let Some(i) = position_of(&next, &imp.name) else {
                 next.push(fresh(imp.name.clone(), imp));
@@ -1239,6 +1288,7 @@ impl AccountBook {
                 // Un compte identique reçoit quand même les caméras et réservations du fichier.
                 cameras_changed |= merge_cameras(&mut next[i].cameras, imp.cameras);
                 cameras_changed |= merge_reservations(&mut next[i].reservations, imp.reservations);
+                cameras_changed |= recorders::merge(&mut next[i].recorders, imp.recorders);
                 summary.identical += 1;
                 continue;
             }
@@ -1249,6 +1299,7 @@ impl AccountBook {
                     next[i].account.net.merge(imp.net);
                     cameras_changed |= merge_cameras(&mut next[i].cameras, imp.cameras);
                     cameras_changed |= merge_reservations(&mut next[i].reservations, imp.reservations);
+                    cameras_changed |= recorders::merge(&mut next[i].recorders, imp.recorders);
                     if imp.password.is_some() {
                         next[i].password = imp.password;
                     }
@@ -1416,6 +1467,56 @@ impl AccountBook {
         Ok(())
     }
 
+    /// Enregistreurs du compte (sans mot de passe).
+    pub fn recorders(&self, id: &str) -> Result<Vec<Recorder>, AccountError> {
+        Ok(self.entries[self.index_of(id)?].recorders.iter().map(|r| r.recorder.clone()).collect())
+    }
+
+    /// Ajoute un enregistreur au compte (Cadrage : « Enregistrer ce NVR »).
+    pub fn add_recorder(&mut self, id: &str, input: RecorderIn) -> Result<Recorder, AccountError> {
+        let index = self.index_of(id)?;
+        let input = RecorderIn { id: None, ..input };
+        let mut list: Vec<RecorderIn> = self.entries[index]
+            .recorders
+            .iter()
+            .map(|r| RecorderIn {
+                id: Some(r.recorder.id.clone()),
+                name: r.recorder.name.clone(),
+                address: r.recorder.address.clone(),
+                https: r.recorder.https,
+                login: r.recorder.login.clone(),
+                password: None,
+            })
+            .collect();
+        list.push(input);
+        let resolved = recorders::resolve(&self.entries[index].recorders, list)?;
+        let added = resolved.last().expect("ajouté").recorder.clone();
+        let mut next = self.entries.clone();
+        next[index].recorders = resolved;
+        self.write(&next)?;
+        self.entries = next;
+        Ok(added)
+    }
+
+    /// Un enregistreur, de n'importe quel compte, avec ses identifiants.
+    pub fn recorder(&self, recorder_id: &str) -> Result<(Recorder, Credentials), AccountError> {
+        let s = self.stored_recorder(recorder_id)?;
+        Ok((s.recorder.clone(), Credentials { login: s.recorder.login.clone(), password: s.password.clone() }))
+    }
+
+    /// Pour la fiche du compte, qui le montre à la demande.
+    pub fn recorder_password(&self, recorder_id: &str) -> Result<Secret, AccountError> {
+        Ok(self.stored_recorder(recorder_id)?.password.clone())
+    }
+
+    fn stored_recorder(&self, recorder_id: &str) -> Result<&recorders::Stored, AccountError> {
+        self.entries
+            .iter()
+            .flat_map(|e| e.recorders.iter())
+            .find(|r| r.recorder.id == recorder_id)
+            .ok_or(AccountError::NotFound)
+    }
+
     fn index_of(&self, id: &str) -> Result<usize, AccountError> {
         self.entries
             .iter()
@@ -1459,6 +1560,9 @@ impl AccountBook {
                 }
                 if !e.reservations.is_empty() {
                     a["reserved"] = serde_json::to_value(&e.reservations).expect("json");
+                }
+                if !e.recorders.is_empty() {
+                    a["recorders"] = recorders::to_json(&e.recorders, true);
                 }
                 a
             })

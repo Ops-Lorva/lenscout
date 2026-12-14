@@ -94,8 +94,9 @@ en francés, inglés y español.
   equipo se guarda con su tipo, fabricante y nombre, cuenta como ocupado hasta
   «Olvidar», y por encima del 80 % de uso LenScout propone una máscara más amplia.
   Exportación CSV.
-- Pestaña **NVR**: guarde grabadores Hikvision (dirección, usuario, contraseña — sellada
-  como la de las cuentas).
+- Sección **NVR** de la ficha de una cuenta: sus grabadores Hikvision (dirección, usuario,
+  contraseña — sellada como la de la cuenta). Siguen a la cuenta al exportar, importar y
+  eliminar.
 
 ### Encuadre
 - Conéctese a una cámara con la cuenta elegida y vea su vídeo en directo, lo bastante

@@ -7,6 +7,7 @@ use lenscout_core::accounts::{
     Account, AccountBook, AccountError, AccountNetwork, Choice, Exclusions, ImportKind, ImportPlan, ImportSummary,
     KnownCamera, NetworkFill, ReservedIp, Startup, current_devices, unix_now, write_file_private,
 };
+use lenscout_core::recorders::{Recorder, RecorderIn};
 use lenscout_core::secret::Secret;
 use lenscout_core::transport::Credentials;
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,8 @@ use tauri::State;
 /// Erreurs : codes stables (`empty_field`, `duplicate_name`, `not_found`,
 /// `secret_missing`, `io`, `import_invalid`, `file_unwritable`,
 /// `file_unreadable`, `invalid_pc_ip`, `missing_mask`, `invalid_gateway`,
-/// `gateway_outside_network`, `invalid_exclusions`), traduits par le front. Le message de
+/// `gateway_outside_network`, `invalid_exclusions`, `bad_address`,
+/// `duplicate_recorder`), traduits par le front. Le message de
 /// l'OS n'est pas renvoyé.
 fn code(e: AccountError) -> String {
     match e {
@@ -30,6 +32,8 @@ fn code(e: AccountError) -> String {
         AccountError::InvalidGateway => "invalid_gateway",
         AccountError::GatewayOutsideNetwork => "gateway_outside_network",
         AccountError::InvalidExclusions => "invalid_exclusions",
+        AccountError::BadAddress => "bad_address",
+        AccountError::DuplicateRecorder => "duplicate_recorder",
     }
     .to_string()
 }
@@ -52,6 +56,8 @@ pub struct AccountEntry {
     #[serde(flatten)]
     pub net: AccountNetwork,
     pub has_secret: bool,
+    /// Enregistreurs du compte, sans leur mot de passe.
+    pub recorders: Vec<Recorder>,
 }
 
 pub(crate) fn accounts_list(book: &AccountBook) -> Vec<AccountEntry> {
@@ -59,6 +65,7 @@ pub(crate) fn accounts_list(book: &AccountBook) -> Vec<AccountEntry> {
         .into_iter()
         .map(|a| AccountEntry {
             has_secret: book.has_secret(&a.id),
+            recorders: book.recorders(&a.id).unwrap_or_default(),
             id: a.id,
             name: a.name,
             login: a.login,
@@ -259,8 +266,9 @@ pub(crate) fn account_create(
     login: &str,
     password: Secret,
     net: AccountNetwork,
+    recorders: Vec<RecorderIn>,
 ) -> Result<Account, String> {
-    book.create(name, login, password, net).map_err(code)
+    book.create_full(name, login, password, net, recorders).map_err(code)
 }
 
 pub(crate) fn account_update(
@@ -270,8 +278,19 @@ pub(crate) fn account_update(
     login: &str,
     password: Option<Secret>,
     net: AccountNetwork,
+    recorders: Option<Vec<RecorderIn>>,
 ) -> Result<Account, String> {
-    book.update(id, name, login, password, net).map_err(code)
+    book.update_full(id, name, login, password, net, recorders).map_err(code)
+}
+
+/// Mot de passe d'UN enregistreur, à l'ouverture de l'accordéon NVR de la fiche.
+pub(crate) fn recorder_password(book: &AccountBook, recorder_id: &str) -> Result<RevealedPassword, String> {
+    book.recorder_password(recorder_id).map(RevealedPassword).map_err(code)
+}
+
+/// Range un enregistreur dans un compte (Cadrage : « Enregistrer ce NVR »).
+pub(crate) fn account_add_recorder(book: &mut AccountBook, id: &str, recorder: RecorderIn) -> Result<Recorder, String> {
+    book.add_recorder(id, recorder).map_err(code)
 }
 
 /// Mot de passe montré dans la fiche Modifier. Sérialisé tel quel pour le
@@ -439,10 +458,12 @@ pub async fn cmd_account_create(
     password: Secret,
     // Absent (ancien front) : aucun champ réseau.
     net: Option<AccountNetwork>,
+    // Absent : aucun enregistreur.
+    recorders: Option<Vec<RecorderIn>>,
     state: State<'_, Mutex<AccountBook>>,
 ) -> Result<Account, String> {
     let mut book = lock(&state)?;
-    account_create(&mut book, &name, &login, password, net.unwrap_or_default())
+    account_create(&mut book, &name, &login, password, net.unwrap_or_default(), recorders.unwrap_or_default())
 }
 
 #[tauri::command]
@@ -452,10 +473,26 @@ pub async fn cmd_account_update(
     login: String,
     password: Option<Secret>,
     net: Option<AccountNetwork>,
+    // Absent : les enregistreurs du compte restent tels quels.
+    recorders: Option<Vec<RecorderIn>>,
     state: State<'_, Mutex<AccountBook>>,
 ) -> Result<Account, String> {
     let mut book = lock(&state)?;
-    account_update(&mut book, &id, &name, &login, password, net.unwrap_or_default())
+    account_update(&mut book, &id, &name, &login, password, net.unwrap_or_default(), recorders)
+}
+
+/// Déchiffre le mot de passe d'UN enregistreur (accordéon NVR de la fiche).
+#[tauri::command]
+pub async fn cmd_recorder_password(id: String, state: State<'_, Mutex<AccountBook>>) -> Result<RevealedPassword, String> {
+    let book = lock(&state)?;
+    recorder_password(&book, &id)
+}
+
+/// Range un enregistreur saisi dans le Cadrage dans un compte.
+#[tauri::command]
+pub async fn cmd_account_add_recorder(id: String, recorder: RecorderIn, state: State<'_, Mutex<AccountBook>>) -> Result<Recorder, String> {
+    let mut book = lock(&state)?;
+    account_add_recorder(&mut book, &id, recorder)
 }
 
 /// Déchiffre le mot de passe d'UN compte, à l'ouverture de sa fiche.
@@ -605,7 +642,7 @@ mod tests {
     #[test]
     fn password_is_revealed_for_one_account_only_never_in_debug() {
         let (mut book, _g_book) = book();
-        let acc = account_create(&mut book, "A", "r", Secret::new("Unique-Pw-9".into()), no_net()).unwrap();
+        let acc = account_create(&mut book, "A", "r", Secret::new("Unique-Pw-9".into()), no_net(), vec![]).unwrap();
         fn wiped<T: zeroize::ZeroizeOnDrop>() {}
         wiped::<RevealedPassword>();
         let shown = account_password(&book, &acc.id).unwrap().unwrap();
@@ -632,7 +669,7 @@ mod tests {
             (AccountNetwork { exclusions: Some("10.0.1.9-10.0.1.2".into()), ..no_net() }, "invalid_exclusions"),
         ];
         for (n, want) in cases {
-            assert_eq!(account_create(&mut book, "A", "r", pwd(), n).unwrap_err(), want);
+            assert_eq!(account_create(&mut book, "A", "r", pwd(), n, vec![]).unwrap_err(), want);
         }
         assert!(book.list().is_empty());
     }
@@ -646,7 +683,7 @@ mod tests {
             gateway: Some("192.168.1.1".into()),
             exclusions: Some("192.168.1.2-192.168.1.9".into()),
         };
-        account_create(&mut src, "Mairie", "root", Secret::new("x".into()), full).unwrap();
+        account_create(&mut src, "Mairie", "root", Secret::new("x".into()), full, vec![]).unwrap();
         let json = serde_json::to_value(accounts_list(&src)).unwrap();
         assert_eq!(json[0]["pc_ip"], "192.168.1.250/24");
         assert_eq!(json[0]["network"], "192.168.1.0/24");
@@ -655,7 +692,7 @@ mod tests {
         let (path, _g_path) = temp_file("n.lenscout");
         accounts_export(&src, &path).unwrap();
         let (mut dst, _g_dst) = book();
-        account_create(&mut dst, "Mairie", "root", Secret::new("x".into()), no_net()).unwrap();
+        account_create(&mut dst, "Mairie", "root", Secret::new("x".into()), no_net(), vec![]).unwrap();
         let plan = serde_json::to_value(accounts_import_plan(&dst, &path).unwrap()).unwrap();
         assert_eq!(plan["items"][0]["kind"], "differs");
         assert_eq!(plan["items"][0]["network_differs"], true);
@@ -667,7 +704,7 @@ mod tests {
     fn exclusions_of_the_chosen_account_only() {
         let (mut book, _g_book) = book();
         let n = AccountNetwork { exclusions: Some("10.0.0.5".into()), ..no_net() };
-        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), n).unwrap();
+        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), n, vec![]).unwrap();
         let state = Mutex::new(book);
         assert!(exclusions_for(&state, Some(&acc.id)).contains("10.0.0.5".parse().unwrap()));
         // Aucun compte, ou un compte disparu : rien d'exclu, la recherche continue.
@@ -687,7 +724,7 @@ mod tests {
     fn known_cameras_are_reserved_except_the_ones_being_moved() {
         let (mut book, _g_book) = book();
         let n = AccountNetwork { exclusions: Some("10.0.8.5".into()), ..site() };
-        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), n).unwrap();
+        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), n, vec![]).unwrap();
         book.remember(&acc.id, vec![cam("10.0.8.20", "S1"), cam("10.0.8.21", "S2")]).unwrap();
         let state = Mutex::new(book);
         let ip = |s: &str| s.parse::<std::net::Ipv4Addr>().unwrap();
@@ -712,7 +749,7 @@ mod tests {
     #[test]
     fn reserved_ips_are_held_even_for_the_cameras_being_moved() {
         let (mut book, _g_book) = book();
-        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), site()).unwrap();
+        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), site(), vec![]).unwrap();
         let ip = |s: &str| s.parse::<std::net::Ipv4Addr>().unwrap();
         account_reserve(&mut book, &acc.id, "10.0.8.60", Some("Cam 110".into())).unwrap();
         let state = Mutex::new(book);
@@ -723,7 +760,7 @@ mod tests {
     #[test]
     fn a_device_unseen_for_six_months_is_not_held() {
         let (mut book, _g_book) = book();
-        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), site()).unwrap();
+        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), site(), vec![]).unwrap();
         let old = lenscout_core::accounts::unix_now() - 181 * 24 * 3600;
         let stale = SeenDevice { first_seen: old, last_seen: old, ..seen_device("10.0.8.40", None) };
         book.record_survey(&acc.id, vec![stale, seen_device("10.0.8.41", None)], old).unwrap();
@@ -736,7 +773,7 @@ mod tests {
     #[test]
     fn reservations_are_listed_made_and_released_with_stable_codes() {
         let (mut book, _g_book) = book();
-        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), site()).unwrap();
+        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), site(), vec![]).unwrap();
         assert_eq!(account_reserve(&mut book, &acc.id, "pas une ip", None).unwrap_err(), "bad_ip");
         account_reserve(&mut book, &acc.id, " 10.0.8.60 ", Some("Cam 110".into())).unwrap();
         let json = serde_json::to_value(account_reservations(&book, &acc.id).unwrap()).unwrap();
@@ -751,7 +788,7 @@ mod tests {
     #[test]
     fn reserved_holds_surveyed_devices_but_not_own() {
         let (mut book, _g_book) = book();
-        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), site()).unwrap();
+        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), site(), vec![]).unwrap();
         book.record_survey(&acc.id, vec![seen_device("10.0.8.30", Some("AA:BB:CC:00:00:30")), seen_device("10.0.8.31", None)], 5).unwrap();
         let state = Mutex::new(book);
         let ip = |s: &str| s.parse::<std::net::Ipv4Addr>().unwrap();
@@ -765,7 +802,7 @@ mod tests {
     #[test]
     fn devices_of_an_account_are_listed_with_their_date_and_forgotten_by_key() {
         let (mut book, _g_book) = book();
-        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), site()).unwrap();
+        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), site(), vec![]).unwrap();
         let json = serde_json::to_value(account_devices(&book, &acc.id).unwrap()).unwrap();
         assert_eq!(json, serde_json::json!({"devices": [], "surveyed_at": null}));
         book.record_survey(&acc.id, vec![seen_device("10.0.8.30", Some("AA:BB:CC:00:00:30"))], 5).unwrap();
@@ -780,7 +817,7 @@ mod tests {
     #[test]
     fn cameras_of_an_account_are_listed_and_forgotten_by_key() {
         let (mut book, _g_book) = book();
-        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), site()).unwrap();
+        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), site(), vec![]).unwrap();
         book.remember(&acc.id, vec![cam("10.0.8.20", "S1")]).unwrap();
         let json = serde_json::to_value(account_cameras(&book, &acc.id).unwrap()).unwrap();
         assert_eq!(json[0]["ip"], "10.0.8.20");
@@ -815,11 +852,20 @@ mod tests {
             "root",
             Secret::new("S3cr3t-Unique!".into()),
             no_net(),
+            vec![serde_json::from_value(serde_json::json!({
+                "name": "NVR", "address": "10.0.0.5", "login": "admin", "password": "Nvr-Unique-7"
+            }))
+            .unwrap()],
         )
         .unwrap();
         let json = serde_json::to_string(&accounts_list(&book)).unwrap();
-        assert!(!json.contains("S3cr3t"));
+        assert!(!json.contains("S3cr3t") && !json.contains("Nvr-Unique"));
         assert!(json.contains("Défaut LORVA"));
+        let rec = &serde_json::to_value(accounts_list(&book)).unwrap()[0]["recorders"][0];
+        assert_eq!((rec["name"].as_str(), rec["address"].as_str(), rec["login"].as_str()), (Some("NVR"), Some("10.0.0.5"), Some("admin")));
+        let id = rec["id"].as_str().unwrap();
+        assert_eq!(serde_json::to_value(recorder_password(&book, id).unwrap()).unwrap(), "Nvr-Unique-7");
+        assert_eq!(recorder_password(&book, "zzz").map(|_| ()).unwrap_err(), "not_found");
     }
 
     #[test]
@@ -829,7 +875,7 @@ mod tests {
         let path = _dir.0.join("accounts.json");
         std::fs::write(&path, r#"[{"id":"lost","name":"B","login":"r"}]"#).unwrap();
         let mut book = AccountBook::load(path).unwrap();
-        let ok = account_create(&mut book, "A", "r", Secret::new("x".into()), no_net()).unwrap();
+        let ok = account_create(&mut book, "A", "r", Secret::new("x".into()), no_net(), vec![]).unwrap();
         let entries = accounts_list(&book);
         let flag = |id: &str| entries.iter().find(|e| e.id == id).unwrap().has_secret;
         assert!(flag(&ok.id));
@@ -853,7 +899,7 @@ mod tests {
         // Rien de posé à côté : rien à faire.
         assert!(absorb_old_accounts(&mut book, &aside));
         let mut old = book_at(&aside);
-        account_create(&mut old, "Gare", "root", Secret::new("x".into()), no_net()).unwrap();
+        account_create(&mut old, "Gare", "root", Secret::new("x".into()), no_net(), vec![]).unwrap();
         assert!(absorb_old_accounts(&mut book, &aside));
         assert_eq!(book.list().len(), 1);
         // Le fichier fusionné est renommé (jamais effacé) : pas de seconde fusion.
@@ -897,12 +943,12 @@ mod tests {
         let (mut book, _g_book) = book();
         let pwd = || Secret::new("x".into());
         assert_eq!(
-            account_create(&mut book, " ", "r", pwd(), no_net()).unwrap_err(),
+            account_create(&mut book, " ", "r", pwd(), no_net(), vec![]).unwrap_err(),
             "empty_field"
         );
-        account_create(&mut book, "A", "r", pwd(), no_net()).unwrap();
+        account_create(&mut book, "A", "r", pwd(), no_net(), vec![]).unwrap();
         assert_eq!(
-            account_create(&mut book, "a", "r", pwd(), no_net()).unwrap_err(),
+            account_create(&mut book, "a", "r", pwd(), no_net(), vec![]).unwrap_err(),
             "duplicate_name"
         );
         assert_eq!(account_remove(&mut book, "nope").unwrap_err(), "not_found");
@@ -922,8 +968,8 @@ mod tests {
     #[test]
     fn update_without_password_keeps_it() {
         let (mut book, _g_book) = book();
-        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), no_net()).unwrap();
-        let upd = account_update(&mut book, &acc.id, "B", "r2", None, no_net()).unwrap();
+        let acc = account_create(&mut book, "A", "r", Secret::new("x".into()), no_net(), vec![]).unwrap();
+        let upd = account_update(&mut book, &acc.id, "B", "r2", None, no_net(), None).unwrap();
         assert_eq!((upd.name.as_str(), upd.login.as_str()), ("B", "r2"));
         assert_eq!(book.credentials(&acc.id).unwrap().password.expose(), "x");
     }
@@ -936,8 +982,8 @@ mod tests {
     #[test]
     fn export_writes_the_sealed_file_and_counts() {
         let (mut src, _g_src) = book();
-        account_create(&mut src, "Mairie Arles", "root-unique", Secret::new("S3cr3t-Unique!".into()), no_net()).unwrap();
-        account_create(&mut src, "Gare", "admin", Secret::new("x".into()), no_net()).unwrap();
+        account_create(&mut src, "Mairie Arles", "root-unique", Secret::new("S3cr3t-Unique!".into()), no_net(), vec![]).unwrap();
+        account_create(&mut src, "Gare", "admin", Secret::new("x".into()), no_net(), vec![]).unwrap();
         let (path, _g_path) = temp_file("lenscout-comptes.lenscout");
         assert_eq!(accounts_export(&src, &path).unwrap(), 2);
         let raw = std::fs::read_to_string(&path).unwrap();
@@ -954,12 +1000,12 @@ mod tests {
     #[test]
     fn import_plan_has_flat_kinds_and_no_secret() {
         let (mut src, _g_src) = book();
-        account_create(&mut src, "Mairie Arles", "root-unique", Secret::new("S3cr3t-Unique!".into()), no_net()).unwrap();
-        account_create(&mut src, "Gare", "admin", Secret::new("x".into()), no_net()).unwrap();
+        account_create(&mut src, "Mairie Arles", "root-unique", Secret::new("S3cr3t-Unique!".into()), no_net(), vec![]).unwrap();
+        account_create(&mut src, "Gare", "admin", Secret::new("x".into()), no_net(), vec![]).unwrap();
         let (path, _g_path) = temp_file("a.lenscout");
         accounts_export(&src, &path).unwrap();
         let (mut dst, _g_dst) = book();
-        account_create(&mut dst, "Mairie Arles", "autre", Secret::new("S3cr3t-Unique!".into()), no_net()).unwrap();
+        account_create(&mut dst, "Mairie Arles", "autre", Secret::new("S3cr3t-Unique!".into()), no_net(), vec![]).unwrap();
         let plan = accounts_import_plan(&dst, &path).unwrap();
         let json = serde_json::to_string(&plan).unwrap();
         assert!(!json.contains("S3cr3t") && !json.contains("root-unique"));
@@ -976,11 +1022,11 @@ mod tests {
     #[test]
     fn keep_both_choice_is_applied() {
         let (mut src, _g_src) = book();
-        account_create(&mut src, "Mairie", "root", Secret::new("a".into()), no_net()).unwrap();
+        account_create(&mut src, "Mairie", "root", Secret::new("a".into()), no_net(), vec![]).unwrap();
         let (path, _g_path) = temp_file("a.lenscout");
         accounts_export(&src, &path).unwrap();
         let (mut dst, _g_dst) = book();
-        account_create(&mut dst, "Mairie", "autre", Secret::new("b".into()), no_net()).unwrap();
+        account_create(&mut dst, "Mairie", "autre", Secret::new("b".into()), no_net(), vec![]).unwrap();
         // Les choix arrivent du front en JSON : on passe par la vraie désérialisation.
         let choices: HashMap<String, ChoiceIn> = serde_json::from_str(r#"{"Mairie":"keep_both"}"#).unwrap();
         let summary = accounts_import_apply(&mut dst, &path, choices).unwrap();
@@ -991,7 +1037,7 @@ mod tests {
     #[test]
     fn unreadable_import_is_import_invalid_and_changes_nothing() {
         let (mut dst, _g_dst) = book();
-        account_create(&mut dst, "A", "r", Secret::new("x".into()), no_net()).unwrap();
+        account_create(&mut dst, "A", "r", Secret::new("x".into()), no_net(), vec![]).unwrap();
         let (path, _g_path) = temp_file("junk.lenscout");
         std::fs::write(&path, b"{\"format\":\"autre\"}").unwrap();
         assert_eq!(accounts_import_plan(&dst, &path).unwrap_err(), "import_invalid");
@@ -1007,7 +1053,7 @@ mod tests {
     #[test]
     fn export_adds_the_extension_when_missing() {
         let (mut src, _g_src) = book();
-        account_create(&mut src, "A", "r", Secret::new("x".into()), no_net()).unwrap();
+        account_create(&mut src, "A", "r", Secret::new("x".into()), no_net(), vec![]).unwrap();
         let (bare, _g_bare) = temp_file("sauvegarde");
         accounts_export(&src, &bare).unwrap();
         assert!(bare.with_extension("lenscout").exists() && !bare.exists());
@@ -1021,7 +1067,7 @@ mod tests {
     fn export_is_private_even_over_a_stale_temp() {
         use std::os::unix::fs::PermissionsExt;
         let (mut src, _g_src) = book();
-        account_create(&mut src, "A", "r", Secret::new("x".into()), no_net()).unwrap();
+        account_create(&mut src, "A", "r", Secret::new("x".into()), no_net(), vec![]).unwrap();
         let (path, _g_path) = temp_file("c.lenscout");
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
@@ -1036,7 +1082,7 @@ mod tests {
     #[test]
     fn io_errors_on_the_chosen_file_have_their_own_codes() {
         let (mut src, _g_src) = book();
-        account_create(&mut src, "A", "r", Secret::new("x".into()), no_net()).unwrap();
+        account_create(&mut src, "A", "r", Secret::new("x".into()), no_net(), vec![]).unwrap();
         let (plain, _g_plain) = temp_file("ordinaire");
         std::fs::write(&plain, b"x").unwrap();
         let path = plain.join("d.lenscout");

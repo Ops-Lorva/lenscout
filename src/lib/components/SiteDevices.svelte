@@ -127,7 +127,7 @@
             <td class="dim-t cut" title={gone ? $_('sitenet.absent') : undefined}>{#if gone}<i class="absent" aria-label={$_('sitenet.absent')}></i>{/if}{seenOn(d.last_seen)}</td>
             <td class="ra">
               {#if ip !== null}<button class="mini" type="button" onclick={(e) => { e.stopPropagation(); onFrame(ip); }}>{$_('network.frame')}</button>{/if}
-              {#if d.kind === 'nvr'}<button class="mini" type="button" onclick={(e) => { e.stopPropagation(); openNvr({ address: d.ip }); }}>{$_('nvr.seeCameras')}</button>{/if}
+              {#if d.kind === 'nvr'}<button class="mini" type="button" onclick={(e) => { e.stopPropagation(); openNvr({ address: d.ip, account: accountId }); }}>{$_('nvr.seeCameras')}</button>{/if}
               <button class="mini" type="button" class:danger={forgetting === deviceKey(d)} onclick={(e) => { e.stopPropagation(); void forget(d); }}>
                 {forgetting === deviceKey(d) ? $_('sitenet.confirmForget') : $_('sitenet.forget')}
               </button>

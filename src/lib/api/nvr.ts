@@ -1,6 +1,6 @@
 import { Channel as IpcChannel, invoke } from '@tauri-apps/api/core';
 
-/** Miroir de `Recorder` (recorders.rs) : jamais le mot de passe, sauf `recorderPassword`. */
+/** Miroir de `Recorder` (recorders.rs), rangé dans son compte : jamais le mot de passe, sauf `recorderPassword`. */
 export interface Recorder {
   id: string;
   name: string;
@@ -10,13 +10,46 @@ export interface Recorder {
   login: string;
 }
 
-/** Champs de la fiche envoyés à Rust ; le mot de passe part à côté. */
-export interface RecorderFields {
+/** Miroir de `RecorderIn` : `id` `null` = nouveau ; `password` `null` = inchangé. */
+export interface RecorderIn {
+  id: string | null;
   name: string;
   address: string;
   https: boolean;
   login: string;
+  password: string | null;
 }
+
+/** Une ligne de l'accordéon NVR de la fiche du compte. */
+export interface RecorderRow {
+  id: string | null;
+  name: string;
+  address: string;
+  https: boolean;
+  login: string;
+  password: string;
+  /** Mot de passe lu à l'ouverture : renvoyé `null` s'il n'a pas bougé. */
+  prefilled: string;
+}
+
+export const recorderRows = (list: Recorder[]): RecorderRow[] =>
+  list.map((r) => ({ id: r.id, name: r.name, address: r.address, https: r.https, login: r.login, password: '', prefilled: '' }));
+
+export const recordersToSend = (rows: RecorderRow[]): RecorderIn[] =>
+  rows.map((r) => ({
+    id: r.id,
+    name: r.name.trim(),
+    address: r.address.trim(),
+    https: r.https,
+    login: r.login.trim(),
+    password: r.password === '' || r.password === r.prefilled ? null : r.password,
+  }));
+
+/** Sélecteur du Cadrage : les comptes qui ont des enregistreurs, dans l'ordre. */
+export const recorderChoices = (accounts: { id: string; name: string; recorders?: Recorder[] }[]) =>
+  accounts
+    .filter((a) => a.recorders?.length)
+    .map((a) => ({ account: a.id, label: a.name, recorders: a.recorders ?? [] }));
 
 /** Miroir de `nvr::Channel`. `online` : `null` quand l'enregistreur ne le dit pas. */
 export interface NvrChannel {
@@ -39,14 +72,13 @@ export interface Direct {
   password: string;
 }
 
-export const listRecorders = () => invoke<Recorder[]>('cmd_recorders_list');
-export const createRecorder = (fields: RecorderFields, password: string) =>
-  invoke<Recorder>('cmd_recorder_create', { fields, password });
-/** `password` `null` : inchangé. */
-export const updateRecorder = (id: string, fields: RecorderFields, password: string | null) =>
-  invoke<Recorder>('cmd_recorder_update', { id, fields, password });
-export const removeRecorder = (id: string) => invoke<void>('cmd_recorder_remove', { id });
-/** Mot de passe d'UN enregistreur, pour la fiche Modifier ; ne pas le garder après. */
+/** Range un enregistreur saisi dans le Cadrage dans un compte ; son nom sera son adresse. */
+export const addRecorder = (account: string, d: Direct) =>
+  invoke<Recorder>('cmd_account_add_recorder', {
+    id: account,
+    recorder: { id: null, name: '', address: d.address.trim(), https: d.https, login: d.login.trim(), password: d.password },
+  });
+/** Mot de passe d'UN enregistreur, pour la fiche du compte ; ne pas le garder après. */
 export const recorderPassword = (id: string) => invoke<string>('cmd_recorder_password', { id });
 
 /** Ouvre un enregistreur enregistré ou saisi : identité et canaux, lus par Rust. */

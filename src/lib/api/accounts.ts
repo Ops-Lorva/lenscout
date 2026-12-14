@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { Recorder, RecorderIn } from './nvr.ts';
 
 /** Miroir de `Account` (accounts.rs). Aucun mot de passe ne revient de Rust, sauf `accountPassword`. */
 export interface Account {
@@ -40,6 +41,8 @@ export const pcIpError = (pcIp: string): string => {
 /** Entrée de liste : `has_secret` faux = compte sans mot de passe, à ressaisir. */
 export interface AccountEntry extends Account {
   has_secret: boolean;
+  /** Enregistreurs (NVR) du compte, sans mot de passe. */
+  recorders: Recorder[];
 }
 
 export const ACCOUNT_KEY = 'lenscout.account';
@@ -47,11 +50,15 @@ export const ACCOUNT_KEY = 'lenscout.account';
 export const listAccounts = () => invoke<AccountEntry[]>('cmd_accounts_list');
 /** Code d'un démarrage dégradé (rendu une seule fois), ou `null`. */
 export const accountsStartup = () => invoke<string | null>('cmd_accounts_startup');
-export const createAccount = (name: string, login: string, password: string, net: AccountNetIn) =>
-  invoke<Account>('cmd_account_create', { name, login, password, net });
-/** `password` absent ou `null` : le mot de passe reste inchangé. Les champs réseau sont remplacés. */
-export const updateAccount = (id: string, name: string, login: string, password: string | null, net: AccountNetIn) =>
-  invoke<Account>('cmd_account_update', { id, name, login, password, net });
+export const createAccount = (name: string, login: string, password: string, net: AccountNetIn, recorders: RecorderIn[] = []) =>
+  invoke<Account>('cmd_account_create', { name, login, password, net, recorders });
+/**
+ * `password` absent ou `null` : le mot de passe reste inchangé. Les champs réseau sont remplacés,
+ * les enregistreurs aussi (`null` : ceux du compte restent).
+ */
+export const updateAccount = (
+  id: string, name: string, login: string, password: string | null, net: AccountNetIn, recorders: RecorderIn[] | null = null,
+) => invoke<Account>('cmd_account_update', { id, name, login, password, net, recorders });
 export const removeAccount = (id: string) => invoke<void>('cmd_account_remove', { id });
 /** Mot de passe d'UN compte, pour la fiche Modifier ; `null` : à ressaisir. Ne pas le garder après la fiche. */
 export const accountPassword = (id: string) => invoke<string | null>('cmd_account_password', { id });

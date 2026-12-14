@@ -1,5 +1,6 @@
-//! Enregistreurs (onglet NVR des Comptes) et leur mosaïque (onglet NVR du
-//! Cadrage). Lecture seule : rien ici n'écrit sur un appareil.
+//! Mosaïque d'un enregistreur (onglet NVR du Cadrage). Les enregistreurs
+//! eux-mêmes sont rangés dans les comptes (`accounts.rs`). Lecture seule :
+//! rien ici n'écrit sur un appareil.
 //!
 //! Pas de garde de sous-réseau comme pour une caméra (`stream::reachable`) :
 //! cette garde empêche le mot de passe d'un compte de partir vers une
@@ -13,10 +14,11 @@ use std::time::Duration;
 
 use lenscout_core::http_client::ReqwestCameraHttp;
 use lenscout_core::nvr::{self, AuthGate, Channel, Event, Listing, NvrError, Source, Target};
-use lenscout_core::recorders::{Recorder, RecorderBook, RecorderError, RecorderInput, parse_address};
+use lenscout_core::accounts::{AccountBook, AccountError};
+use lenscout_core::recorders::parse_address;
 use lenscout_core::secret::Secret;
 use lenscout_core::transport::{CameraHttp, Credentials, NetError};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tauri::State;
 use tauri::ipc::{Channel as IpcChannel, InvokeResponseBody};
 use tokio_util::sync::CancellationToken;
@@ -25,15 +27,14 @@ use tokio_util::sync::CancellationToken;
 /// ou au bout d'un VPN, pas à l'autre bout du monde.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Codes stables : `not_found`, `empty_field`, `duplicate_name`,
-/// `bad_address`, `io`, traduits par le front.
-fn code(e: RecorderError) -> String {
+/// Codes d'une ouverture refusée avant toute requête : `not_found`,
+/// `bad_address`, `empty_field`, `internal`.
+fn book_code(e: AccountError) -> String {
     match e {
-        RecorderError::NotFound => "not_found",
-        RecorderError::EmptyField => "empty_field",
-        RecorderError::DuplicateName => "duplicate_name",
-        RecorderError::BadAddress => "bad_address",
-        RecorderError::Io(_) => "io",
+        AccountError::NotFound => "not_found",
+        AccountError::BadAddress => "bad_address",
+        AccountError::EmptyField => "empty_field",
+        _ => "internal",
     }
     .to_string()
 }
@@ -54,39 +55,6 @@ fn nvr_code(e: &NvrError) -> &'static str {
 
 fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
     m.lock().map_err(|_| "internal".to_string())
-}
-
-/// Mot de passe montré dans la fiche Modifier : sérialisé pour le front,
-/// jamais par `Debug`.
-pub struct RevealedPassword(Secret);
-
-impl Serialize for RevealedPassword {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.0.expose())
-    }
-}
-
-impl std::fmt::Debug for RevealedPassword {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("***")
-    }
-}
-
-/// Champs de la fiche, tels que le front les envoie.
-#[derive(Deserialize, Debug)]
-pub struct RecorderFields {
-    #[serde(default)]
-    pub name: String,
-    pub address: String,
-    #[serde(default)]
-    pub https: bool,
-    pub login: String,
-}
-
-impl RecorderFields {
-    fn input(&self) -> RecorderInput<'_> {
-        RecorderInput { name: &self.name, address: &self.address, https: self.https, login: &self.login }
-    }
 }
 
 /// Enregistreur saisi dans le Cadrage sans être enregistré.
@@ -204,61 +172,25 @@ pub(crate) async fn watch_with(
     .map_err(|e| nvr_code(&e).to_string())
 }
 
-#[tauri::command]
-pub async fn cmd_recorders_list(state: State<'_, Mutex<RecorderBook>>) -> Result<Vec<Recorder>, String> {
-    Ok(lock(&state)?.list())
-}
-
-#[tauri::command]
-pub async fn cmd_recorder_create(
-    fields: RecorderFields,
-    password: Secret,
-    state: State<'_, Mutex<RecorderBook>>,
-) -> Result<Recorder, String> {
-    lock(&state)?.create(fields.input(), password).map_err(code)
-}
-
-/// `password` absent : celui d'avant reste.
-#[tauri::command]
-pub async fn cmd_recorder_update(
-    id: String,
-    fields: RecorderFields,
-    password: Option<Secret>,
-    state: State<'_, Mutex<RecorderBook>>,
-) -> Result<Recorder, String> {
-    lock(&state)?.update(&id, fields.input(), password).map_err(code)
-}
-
-/// Déchiffre le mot de passe d'UN enregistreur, à l'ouverture de sa fiche.
-#[tauri::command]
-pub async fn cmd_recorder_password(id: String, state: State<'_, Mutex<RecorderBook>>) -> Result<RevealedPassword, String> {
-    lock(&state)?.password(&id).map(RevealedPassword).map_err(code)
-}
-
-#[tauri::command]
-pub async fn cmd_recorder_remove(id: String, state: State<'_, Mutex<RecorderBook>>) -> Result<(), String> {
-    lock(&state)?.remove(&id).map_err(code)
-}
-
 /// Ouvre un enregistreur enregistré (`id`) ou saisi (`direct`) et rend son
-/// identité et ses canaux. Codes : ceux de `nvr_code` et de `code`.
+/// identité et ses canaux. Codes : ceux de `nvr_code` et de `book_code`.
 #[tauri::command]
 pub async fn cmd_nvr_open(
     id: Option<String>,
     direct: Option<Direct>,
-    book: State<'_, Mutex<RecorderBook>>,
+    accounts: State<'_, Mutex<AccountBook>>,
     nvr: State<'_, NvrState>,
 ) -> Result<Listing, String> {
     let (base, creds) = match (id, direct) {
         (Some(id), _) => {
-            let book = lock(&book)?;
-            (book.get(&id).map_err(code)?.base_url(), book.credentials(&id).map_err(code)?)
+            let (recorder, creds) = lock(&accounts)?.recorder(&id).map_err(book_code)?;
+            (recorder.base_url(), creds)
         }
         (None, Some(d)) => {
             if d.login.trim().is_empty() || d.password.expose().is_empty() {
                 return Err("empty_field".into());
             }
-            let (address, https) = parse_address(&d.address, d.https).map_err(code)?;
+            let (address, https) = parse_address(&d.address, d.https).map_err(book_code)?;
             let scheme = if https { "https" } else { "http" };
             (format!("{scheme}://{address}"), Credentials { login: d.login.trim().to_string(), password: d.password })
         }
@@ -314,25 +246,18 @@ mod tests {
 
     #[test]
     fn codes_are_stable_and_never_carry_text() {
+        assert_eq!(book_code(AccountError::Io("/home/x".into())), "internal");
+        assert_eq!(book_code(AccountError::BadAddress), "bad_address");
         assert_eq!(nvr_code(&NvrError::Auth), "auth_failed");
         assert_eq!(nvr_code(&NvrError::Locked), "auth_locked");
         assert_eq!(nvr_code(&NetError::Unreachable("http://192.0.2.40".into()).into()), "unreachable");
         assert_eq!(nvr_code(&NetError::Status(403).into()), "forbidden");
-        assert_eq!(code(RecorderError::Io("/home/x".into())), "io");
-        assert_eq!(code(RecorderError::BadAddress), "bad_address");
         assert_eq!(failure_message(3, &NvrError::NoPicture), r#"{"channel":3,"error":"no_picture"}"#);
     }
 
     #[test]
     fn frame_messages_carry_the_channel_first() {
         assert_eq!(frame_message(258, &[0xFF, 0xD8]), vec![0, 0, 1, 2, 0xFF, 0xD8]);
-    }
-
-    #[test]
-    fn revealed_password_is_hidden_from_debug() {
-        let p = RevealedPassword(Secret::new("S3cr3t-Unique!".into()));
-        assert_eq!(format!("{p:?}"), "***");
-        assert_eq!(serde_json::to_string(&p).unwrap(), r#""S3cr3t-Unique!""#);
     }
 
     #[tokio::test(start_paused = true)]

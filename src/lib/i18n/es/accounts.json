@@ -37,7 +37,9 @@
     "invalid_gateway": "Puerta de enlace no válida",
     "gateway_outside_network": "La puerta de enlace no está en la red",
     "invalid_exclusions": "IP excluidas ilegibles (p. ej. 192.168.1.2-9, 192.168.1.100)",
-    "bad_ip": "Dirección IP no válida"
+    "bad_ip": "Dirección IP no válida",
+    "bad_address": "Dirección de NVR ilegible (ej. 192.168.1.20 o 192.168.1.20:8080)",
+    "duplicate_recorder": "Dos NVR de la cuenta tienen el mismo nombre"
   },
   "notice": {
     "quarantined": "Archivo de cuentas ilegible, apartado",

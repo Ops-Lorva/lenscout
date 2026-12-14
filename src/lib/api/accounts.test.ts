@@ -36,8 +36,8 @@ test('les codes de comptes ont leur libellé', () => {
 
 test('le mot de passe est obligatoire en création et pour un compte sans secret', () => {
   expect(passwordRequired(null)).toBe(true);
-  expect(passwordRequired({ id: 'a', name: 'A', login: 'r', has_secret: false })).toBe(true);
-  expect(passwordRequired({ id: 'a', name: 'A', login: 'r', has_secret: true })).toBe(false);
+  expect(passwordRequired({ id: 'a', name: 'A', login: 'r', has_secret: false, recorders: [] })).toBe(true);
+  expect(passwordRequired({ id: 'a', name: 'A', login: 'r', has_secret: true, recorders: [] })).toBe(false);
 });
 
 test('le signalement de démarrage a son libellé, un code inconnu est ignoré', () => {
@@ -146,9 +146,19 @@ test('champs réseau : vides → null, transmis à la création et à la modific
   expect(net).toEqual({ pc_ip: '192.168.1.250/24', network: null, gateway: '192.168.1.1', exclusions: '192.168.1.2-192.168.1.9' });
   expect(netIn('', '', ' ').exclusions).toBeNull();
   await createAccount('A', 'root', 'pw', net);
-  expect(invoke).toHaveBeenLastCalledWith('cmd_account_create', { name: 'A', login: 'root', password: 'pw', net });
+  expect(invoke).toHaveBeenLastCalledWith('cmd_account_create', { name: 'A', login: 'root', password: 'pw', net, recorders: [] });
   await updateAccount('id', 'A', 'root', null, net);
-  expect(invoke).toHaveBeenLastCalledWith('cmd_account_update', { id: 'id', name: 'A', login: 'root', password: null, net });
+  expect(invoke).toHaveBeenLastCalledWith('cmd_account_update', { id: 'id', name: 'A', login: 'root', password: null, net, recorders: null });
+});
+
+test('les enregistreurs de la fiche partent avec le compte', async () => {
+  invoke.mockResolvedValue({});
+  const net = netIn('', '', '');
+  const recorders = [{ id: null, name: 'NVR', address: '10.0.0.5', https: false, login: 'admin', password: 'pw' }];
+  await createAccount('A', 'root', 'pw', net, recorders);
+  expect(invoke).toHaveBeenLastCalledWith('cmd_account_create', { name: 'A', login: 'root', password: 'pw', net, recorders });
+  await updateAccount('id', 'A', 'root', null, net, recorders);
+  expect(invoke).toHaveBeenLastCalledWith('cmd_account_update', { id: 'id', name: 'A', login: 'root', password: null, net, recorders });
 });
 
 test('ce qui diffère à l’import, réseau compris', () => {

@@ -4,11 +4,11 @@ mod updater;
 use commands::accounts::{
     StartupNotice, absorb_old_accounts, cmd_account_cameras, cmd_account_create, cmd_account_devices, cmd_account_forget_device, cmd_account_forget_all_devices, cmd_account_fill, cmd_account_release, cmd_account_reservations, cmd_account_reserve, cmd_account_forget_camera, cmd_account_password, cmd_account_remove, cmd_accounts_export, cmd_accounts_import_apply,
     cmd_accounts_import_plan, cmd_account_update, cmd_accounts_list,
-    cmd_accounts_startup, notice_code,
+    cmd_accounts_startup, cmd_account_add_recorder, cmd_recorder_password, notice_code,
 };
 use commands::configure::{PreviewStore, TempIpJournal, cmd_apply_action, cmd_batch_apply, cmd_batch_preview};
 use commands::report::{cmd_save_report, cmd_save_xlsx};
-use commands::nvr::{NvrState, cmd_nvr_close, cmd_nvr_open, cmd_nvr_stop, cmd_nvr_watch, cmd_recorder_create, cmd_recorder_password, cmd_recorder_remove, cmd_recorder_update, cmd_recorders_list};
+use commands::nvr::{NvrState, cmd_nvr_close, cmd_nvr_open, cmd_nvr_stop, cmd_nvr_watch};
 use commands::login_test::{LoginTestState, cmd_login_test, cmd_login_test_cancel};
 use commands::site_survey::{SiteSurveyState, cmd_site_survey, cmd_site_survey_cancel};
 use commands::ops::{OpsStore, cmd_ops_close, cmd_ops_creds_step, cmd_ops_preview, cmd_ops_step};
@@ -63,8 +63,6 @@ pub fn run() {
             migration_incomplete |= !absorb_old_accounts(&mut book, &aside);
             app.manage(StartupNotice(Mutex::new(notice_code(&startup, migration_incomplete))));
             app.manage(Mutex::new(book));
-            // Enregistreurs (NVR) : leur propre fichier, même scellement.
-            app.manage(Mutex::new(lenscout_core::recorders::load_or_quarantine(config_dir.join("recorders.json"))));
             // IP temporaire laissée par une session tuée : retirée avant toute
             // action. Un échec est journalisé et n'empêche pas le démarrage ;
             // le journal reste pour la prochaine fois.
@@ -140,11 +138,8 @@ pub fn run() {
             cmd_identify_camera,
             cmd_stream_stop,
             cmd_stream_ack,
-            cmd_recorders_list,
-            cmd_recorder_create,
-            cmd_recorder_update,
             cmd_recorder_password,
-            cmd_recorder_remove,
+            cmd_account_add_recorder,
             cmd_nvr_open,
             cmd_nvr_watch,
             cmd_nvr_stop,

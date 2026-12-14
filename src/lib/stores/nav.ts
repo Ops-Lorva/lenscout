@@ -29,13 +29,15 @@ export function openFraming(ip: string, accountId: string): void {
 }
 
 /**
- * NVR à ouvrir dans l'onglet NVR du Cadrage : enregistré (`id`, « Voir »
- * des Comptes) ou adresse à compléter (`address`, un NVR du relevé ou du
- * scan). Le Cadrage la reprend puis la vide.
+ * NVR à ouvrir dans l'onglet NVR du Cadrage : enregistré dans un compte
+ * (`id`, « Voir les caméras » de la fiche) ou adresse à compléter
+ * (`address`, un NVR du relevé ou du scan ; `account` : celui du site,
+ * proposé pour l'enregistrer). Le Cadrage la reprend puis la vide.
  */
-export const nvrRequest = writable<{ id: string } | { address: string } | null>(null);
+export type NvrRequest = { id: string } | { address: string; account?: string };
+export const nvrRequest = writable<NvrRequest | null>(null);
 
-export function openNvr(req: { id: string } | { address: string }): void {
+export function openNvr(req: NvrRequest): void {
   nvrRequest.set(req);
   page.set('framing');
 }

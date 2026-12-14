@@ -280,6 +280,6 @@ python3 fake_nvr.py --port 8090 --channels 16 --offline 5,12
 # --delay 0.15      : temps de réponse d'une image
 ```
 
-Dans LenScout : Comptes > NVR > Ajouter, adresse `127.0.0.1:8090`, identifiant
+Dans LenScout : Comptes > Modifier un compte > NVR > Ajouter, adresse `127.0.0.1:8090`, identifiant
 `admin`, mot de passe `Mosaique-2026` (`--password` pour un autre). Le journal
 affiche chaque requête avec le nombre en cours et le pic : jamais plus de 2.

@@ -75,4 +75,7 @@ test('« Voir » d’un NVR ouvre Cadrage sur son onglet NVR', () => {
   expect(get(nvrRequest)).toEqual({ id: 'rec-1' });
   openNvr({ address: '192.168.1.20' });
   expect(get(nvrRequest)).toEqual({ address: '192.168.1.20' });
+  // Depuis Site : le compte du site est proposé pour « Enregistrer ce NVR ».
+  openNvr({ address: '192.168.1.20', account: 'acc-1' });
+  expect(get(nvrRequest)).toEqual({ address: '192.168.1.20', account: 'acc-1' });
 });

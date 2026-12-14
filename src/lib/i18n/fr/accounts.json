@@ -37,7 +37,9 @@
     "invalid_gateway": "Passerelle invalide",
     "gateway_outside_network": "La passerelle n'est pas dans le réseau",
     "invalid_exclusions": "IP exclues illisibles (ex. 192.168.1.2-9, 192.168.1.100)",
-    "bad_ip": "Adresse IP invalide"
+    "bad_ip": "Adresse IP invalide",
+    "bad_address": "Adresse de NVR illisible (ex. 192.168.1.20 ou 192.168.1.20:8080)",
+    "duplicate_recorder": "Deux NVR du compte portent le même nom"
   },
   "notice": {
     "quarantined": "Fichier des comptes illisible, mis de côté",

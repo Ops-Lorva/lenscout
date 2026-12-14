@@ -8,8 +8,8 @@ vi.mock('@tauri-apps/api/core', () => ({
   },
 }));
 import {
-  channelLabel, createRecorder, decodeMessage, gridColumns, isNvrModel, openRecorder, recorderAddress, relaunchAfter,
-  TileImages, updateRecorder, watchRecorder,
+  addRecorder, channelLabel, decodeMessage, gridColumns, isNvrModel, openRecorder, recorderAddress, recorderChoices, recorderRows,
+  recordersToSend, relaunchAfter, TileImages, watchRecorder,
 } from './nvr';
 import { errorKey } from './errors';
 
@@ -57,13 +57,38 @@ test('l’adresse affichée garde le schéma seulement en https', () => {
   expect(recorderAddress({ address: '10.0.0.5:8443', https: true })).toBe('https://10.0.0.5:8443');
 });
 
-test('enregistrer et modifier passent les champs et le mot de passe à part', async () => {
+test('un enregistreur saisi se range dans le compte choisi', async () => {
   invoke.mockReset().mockResolvedValue({});
-  const fields = { name: 'A', address: '10.0.0.5', https: false, login: 'admin' };
-  await createRecorder(fields, 'pw');
-  expect(invoke).toHaveBeenLastCalledWith('cmd_recorder_create', { fields, password: 'pw' });
-  await updateRecorder('r1', fields, null);
-  expect(invoke).toHaveBeenLastCalledWith('cmd_recorder_update', { id: 'r1', fields, password: null });
+  await addRecorder('a1', { address: ' 10.0.0.5 ', https: false, login: ' admin ', password: 'pw' });
+  expect(invoke).toHaveBeenLastCalledWith('cmd_account_add_recorder', {
+    id: 'a1', recorder: { id: null, name: '', address: '10.0.0.5', https: false, login: 'admin', password: 'pw' },
+  });
+});
+
+const rec = (id: string, name: string, address = '10.0.0.5') => ({ id, name, address, https: false, login: 'admin' });
+
+test('les lignes de la fiche : mot de passe gardé s’il n’a pas bougé', () => {
+  const rows = recorderRows([rec('r1', 'NVR')]);
+  expect(rows).toEqual([{ id: 'r1', name: 'NVR', address: '10.0.0.5', https: false, login: 'admin', password: '', prefilled: '' }]);
+  rows[0].prefilled = 'old';
+  rows[0].password = 'old';
+  rows.push({ id: null, name: '', address: ' 10.0.0.6 ', https: true, login: ' admin ', password: 'neuf', prefilled: '' });
+  expect(recordersToSend(rows)).toEqual([
+    { id: 'r1', name: 'NVR', address: '10.0.0.5', https: false, login: 'admin', password: null },
+    { id: null, name: '', address: '10.0.0.6', https: true, login: 'admin', password: 'neuf' },
+  ]);
+});
+
+test('le sélecteur du Cadrage range les enregistreurs par compte', () => {
+  const accounts = [
+    { id: 'a1', name: 'Site A', recorders: [rec('r1', 'Entrée'), rec('r2', 'Quai')] },
+    { id: 'a2', name: 'Site B', recorders: [] },
+    { id: 'a3', name: 'Site C', recorders: [rec('r3', 'NVR', '10.0.0.9')] },
+  ];
+  expect(recorderChoices(accounts)).toEqual([
+    { account: 'a1', label: 'Site A', recorders: [rec('r1', 'Entrée'), rec('r2', 'Quai')] },
+    { account: 'a3', label: 'Site C', recorders: [rec('r3', 'NVR', '10.0.0.9')] },
+  ]);
 });
 
 test('ouvrir un enregistreur enregistré ou saisi', async () => {

@@ -13,6 +13,7 @@ export const CODES = [
   'open_failed',
   'empty_field',
   'duplicate_name',
+  'duplicate_recorder',
   'camera_off_subnet',
   'unsupported_brand',
   'not_a_camera',

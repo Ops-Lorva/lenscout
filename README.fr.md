@@ -95,8 +95,9 @@ en français, en anglais et en espagnol.
   appareil est retenu avec son type, son constructeur et son nom, compte comme pris
   jusqu’à « Oublier », et au-delà de 80 % d’occupation LenScout propose un masque plus
   large. Export CSV.
-- Onglet **NVR** : enregistrez des enregistreurs Hikvision (adresse, identifiant, mot de
-  passe — scellé comme celui des comptes).
+- Section **NVR** de la fiche d’un compte : ses enregistreurs Hikvision (adresse,
+  identifiant, mot de passe — scellé comme celui du compte). Ils suivent le compte à
+  l’export, à l’import et à la suppression.
 
 ### Cadrage
 - Se connecter à une caméra avec le compte choisi et afficher son flux en direct, assez

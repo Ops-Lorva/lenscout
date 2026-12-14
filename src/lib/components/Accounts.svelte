@@ -8,14 +8,11 @@
     withExtension, type AccountEntry, type ImportPlan, type ImportSummary,
   } from '#lib/api/accounts.ts';
   import { errorKey } from '#lib/api/errors.ts';
+  import { recorderPassword, recorderRows, recordersToSend, type RecorderRow } from '#lib/api/nvr.ts';
   import { accountList, refreshAccounts } from '#lib/stores/accounts.ts';
-  import { clearStatusIf, openSite, page, status, type Status } from '#lib/stores/nav.ts';
+  import { clearStatusIf, openNvr, openSite, page, status, type Status } from '#lib/stores/nav.ts';
   import ImportSheet from './ImportSheet.svelte';
-  import Recorders from './Recorders.svelte';
-
-  // Deux onglets : les comptes de caméras, et les enregistreurs (NVR).
-  let tab = $state<'accounts' | 'nvr'>('accounts');
-  let recorders = $state<ReturnType<typeof Recorders> | null>(null);
+  import PasswordInput from './PasswordInput.svelte';
 
   // Liste partagée avec les sélecteurs des autres écrans.
   const accounts = $derived<AccountEntry[]>($accountList ?? []);
@@ -37,6 +34,9 @@
   let exclusions = $state('');
   let confirming = $state('');
   let needPassword = $state(true);
+  // Enregistreurs (NVR) du compte, dans l'accordéon de la fiche (fermé à l'ouverture).
+  let recs = $state<RecorderRow[]>([]);
+  let recsOpen = $state(false);
 
   const nameError = $derived(errorCode === 'error.duplicate_name' ? error : '');
   // Masque manquant : vu dès la saisie, ou rendu par Rust (même clé).
@@ -44,7 +44,8 @@
   const pcIpMessage = $derived(pcIpKey ? $_(`accounts.${pcIpKey}`) : '');
   const otherError = $derived(nameError || errorCode === 'error.missing_mask' ? '' : error);
   // Enregistrer reste grisé tant qu'un champ obligatoire est vide ou que l'IP du PC n'a pas de masque.
-  const ready = $derived(name.trim() !== '' && login.trim() !== '' && (!needPassword || password !== '') && !pcIpError(pcIp));
+  const recsReady = $derived(recs.every((r) => r.address.trim() !== '' && r.login.trim() !== '' && (r.id !== null || r.password !== '')));
+  const ready = $derived(name.trim() !== '' && login.trim() !== '' && (!needPassword || password !== '') && !pcIpError(pcIp) && recsReady);
 
   // Import en cours : le fichier choisi et son plan (la feuille s'ouvre dessus).
   let importing = $state<{ path: string; plan: ImportPlan } | null>(null);
@@ -134,8 +135,27 @@
     pcIp = a?.pc_ip ?? '';
     gateway = a?.gateway ?? '';
     exclusions = a?.exclusions ?? '';
+    recs = recorderRows(a?.recorders ?? []);
+    recsOpen = false;
     if (a?.has_secret) void reveal(a.id);
   }
+
+  /** Accordéon ouvert : préremplit (masqués) les mots de passe des enregistreurs, comme celui du compte. */
+  function revealRecorders() {
+    const id = editing;
+    for (const r of recs) {
+      if (!r.id || r.prefilled !== '') continue;
+      const row = r;
+      void recorderPassword(row.id as string).then((p) => {
+        if (editing !== id || row.password !== '' || !recs.includes(row)) return;
+        row.password = p;
+        row.prefilled = p;
+      }).catch(() => {});
+    }
+  }
+
+  const addRecorderRow = () =>
+    recs.push({ id: null, name: '', address: '', https: false, login: '', password: '', prefilled: '' });
 
   /** Préremplit le mot de passe (masqué) ; ignoré si la fiche a changé ou a été fermée entre-temps, ou déjà saisi. */
   async function reveal(id: string) {
@@ -153,6 +173,7 @@
     editing = null;
     password = '';
     prefilled = '';
+    recs = [];
     showPassword = false;
     error = '';
     errorCode = '';
@@ -163,15 +184,19 @@
     errorCode = '';
     try {
       const net = netIn(pcIp, gateway, exclusions);
-      if (editing) await updateAccount(editing, name, login, passwordToSend(password, prefilled), net);
-      else await createAccount(name, login, password, net);
+      const list = recordersToSend(recs);
+      if (editing) await updateAccount(editing, name, login, passwordToSend(password, prefilled), net, list);
+      else await createAccount(name, login, password, net, list);
     } catch (e) {
       fail(e);
       return;
     } finally {
-      // Le mot de passe ne reste pas dans le champ, succès ou non.
+      // Le mot de passe ne reste pas dans le champ, succès ou non (ceux des
+      // enregistreurs non plus : ils seront relus à la prochaine ouverture).
       password = '';
       prefilled = '';
+      for (const r of recs) r.password = r.prefilled = '';
+      recsOpen = false;
     }
     close();
     await refresh();
@@ -219,24 +244,11 @@
 
 <div class="tools bar">
   <span class="title">{$_('common.nav.accounts')}</span>
-  <div class="seg" role="radiogroup" aria-label={$_('common.nav.accounts')}>
-    <label><input type="radio" name="accounts-tab" value="accounts" bind:group={tab} /><span>{$_('nvr.tab.accounts')}</span></label>
-    <label><input type="radio" name="accounts-tab" value="nvr" bind:group={tab} /><span>{$_('nvr.tab.nvr')}</span></label>
-  </div>
-  {#if tab === 'accounts'}
-    <button class="btn" onclick={doImport}>{$_('accounts.import')}</button>
-    <button class="btn" onclick={doExport} disabled={accounts.length === 0}>{$_('accounts.export')}</button>
-    <button class="btn def" onclick={() => open(null)}>{$_('accounts.add')}</button>
-  {:else}
-    <button class="btn def" onclick={() => recorders?.open(null)}>{$_('nvr.add')}</button>
-  {/if}
+  <button class="btn" onclick={doImport}>{$_('accounts.import')}</button>
+  <button class="btn" onclick={doExport} disabled={accounts.length === 0}>{$_('accounts.export')}</button>
+  <button class="btn def" onclick={() => open(null)}>{$_('accounts.add')}</button>
 </div>
 
-{#if tab === 'nvr'}
-  <Recorders bind:this={recorders} />
-{/if}
-
-<div hidden={tab !== 'accounts'}>
 {#if error && editing === null}<p class="err">{$_(error)}</p>{/if}
 
 <div class="cols">
@@ -309,6 +321,32 @@
         <label for="a-excl">{$_('accounts.field.exclusions')}</label>
         <input id="a-excl" class="m" type="text" bind:value={exclusions} placeholder="192.168.1.2-192.168.1.9, 192.168.1.100" autocomplete="off" spellcheck="false" />
       </div>
+      <details class="nvr" bind:open={recsOpen} ontoggle={(e) => { if (e.currentTarget.open) revealRecorders(); }}>
+        <summary>
+          <svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4" /></svg>
+          <span>{$_('nvr.badge')}</span><span class="count">{recs.length}</span>
+        </summary>
+        {#each recs as r, i (r)}
+          <div class="form rec">
+            <label for="r{i}-name">{$_('nvr.field.name')}</label>
+            <input id="r{i}-name" type="text" bind:value={r.name} placeholder={r.address.trim()} autocomplete="off" />
+            <label for="r{i}-addr">{$_('nvr.field.address')}</label>
+            <span class="addr">
+              <input id="r{i}-addr" type="text" bind:value={r.address} placeholder="192.168.1.20" inputmode="decimal" autocomplete="off" spellcheck="false" />
+              <label class="check"><input type="checkbox" bind:checked={r.https} />{$_('nvr.field.https')}</label>
+            </span>
+            <label for="r{i}-login">{$_('nvr.field.login')}</label>
+            <input id="r{i}-login" type="text" bind:value={r.login} autocomplete="off" spellcheck="false" />
+            <label for="r{i}-pw">{$_('nvr.field.password')}</label>
+            <PasswordInput id="r{i}-pw" bind:value={r.password} required={r.id === null} />
+            <span class="full racts">
+              {#if r.id}<button class="mini" type="button" onclick={() => { if (r.id) openNvr({ id: r.id }); }}>{$_('nvr.seeCameras')}</button>{/if}
+              <button class="mini" type="button" onclick={() => recs.splice(i, 1)}>{$_('nvr.remove')}</button>
+            </span>
+          </div>
+        {/each}
+        <button class="mini" type="button" onclick={addRecorderRow}>{$_('nvr.add')}</button>
+      </details>
       <div class="foot">
         <span class="sum" class:e={!!otherError}>{otherError ? $_(otherError) : ''}</span>
         <button class="btn" type="button" onclick={close}>{$_('accounts.cancel')}</button>
@@ -317,8 +355,6 @@
     </form>
     </aside>
   {/if}
-</div>
-
 </div>
 
 {#if importing}
@@ -339,7 +375,19 @@
   form { margin: 0; }
   /* Boutons groupés à côté du titre : ils ne suivent pas le bord de la fenêtre. */
   .tools .title { flex: none; margin-right: 6px; }
-  .tools .seg { margin-right: 6px; }
+  /* Accordéon NVR sous les champs du compte : un bloc par enregistreur. */
+  .nvr { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
+  .nvr summary { display: flex; align-items: center; gap: 8px; cursor: pointer; color: var(--text-2); font-weight: 500; }
+  .nvr summary::-webkit-details-marker { display: none; }
+  .nvr .chev { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; transition: transform .15s; }
+  .nvr[open] .chev { transform: rotate(90deg); }
+  .nvr summary .count { color: var(--text-2); font-weight: 400; font-variant-numeric: tabular-nums; }
+  .nvr .rec { margin: 10px 0; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+  .nvr .addr { display: flex; align-items: center; gap: 8px; }
+  .nvr .addr input[type='text'] { flex: 1; min-width: 0; }
+  .nvr .check { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+  .nvr .check input { width: auto; margin: 0; }
+  .nvr .racts { display: flex; justify-content: flex-end; gap: 4px; }
   /* Œil du mot de passe, dans le champ à droite. */
   .pw { position: relative; display: block; }
   .pw input { padding-right: 30px; }

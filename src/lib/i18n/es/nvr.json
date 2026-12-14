@@ -1,22 +1,13 @@
 {
   "tab": {
-    "accounts": "Cuentas",
     "nvr": "NVR",
     "camera": "Cámara"
   },
   "add": "Añadir",
-  "edit": "Editar",
-  "remove": "Eliminar",
-  "confirmRemove": "Confirmar",
+  "remove": "Quitar",
   "save": "Guardar",
   "cancel": "Cancelar",
-  "none": "Ningún NVR",
-  "view": "Ver",
-  "col": {
-    "name": "Nombre",
-    "address": "Dirección",
-    "login": "Usuario"
-  },
+  "account": "Cuenta",
   "field": {
     "name": "Nombre",
     "address": "Dirección",
@@ -48,11 +39,9 @@
     "auth_locked": "Dos rechazos seguidos: no más intentos con estas credenciales",
     "auth_insecure": "Autenticación en claro rechazada: pasar a HTTPS",
     "bad_address": "Dirección ilegible (ej. 192.168.1.20 o 192.168.1.20:8080)",
-    "duplicate_name": "Nombre ya usado",
     "empty_field": "Campo vacío",
     "forbidden": "Acceso denegado a esta cuenta",
     "internal": "Error interno",
-    "io": "Archivo de NVR inaccesible",
     "no_picture": "Sin imagen",
     "not_a_recorder": "No es un grabador Hikvision",
     "not_found": "NVR no encontrado",

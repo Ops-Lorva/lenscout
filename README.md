@@ -89,8 +89,9 @@ French, English, and Spanish.
 - **Survey** the account's network on site (ping, ARP, NetBIOS and mDNS names): every
   device is kept with its type, vendor and name, counts as taken until forgotten, and
   above 80 % use LenScout suggests a wider mask. Export to CSV.
-- **NVR** tab: save Hikvision recorders (address, login, password — sealed like account
-  passwords).
+- **NVR** section of an account's panel: its Hikvision recorders (address, login,
+  password — sealed like the account's). They follow the account on export, import and
+  deletion.
 
 ### Framing
 - Connect to a camera with the chosen account and show its live stream, fluid enough to
