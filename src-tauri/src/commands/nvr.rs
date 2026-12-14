@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lenscout_core::http_client::ReqwestCameraHttp;
-use lenscout_core::nvr::{self, AuthGate, Channel, Event, Listing, NvrError, Source, Target};
+use lenscout_core::http_client::RecorderHttp;
+use lenscout_core::nvr::{self, AuthGate, Breaker, Channel, Event, Guards, Listing, NvrError, Source, Target};
 use lenscout_core::accounts::{AccountBook, AccountError};
 use lenscout_core::recorders::parse_address;
 use lenscout_core::secret::Secret;
@@ -46,6 +46,7 @@ fn nvr_code(e: &NvrError) -> &'static str {
         NvrError::Locked => "auth_locked",
         NvrError::NotARecorder => "not_a_recorder",
         NvrError::NoPicture => "no_picture",
+        NvrError::Paused(_) => "paused",
         NvrError::Net(NetError::InsecureBasic) => "auth_insecure",
         NvrError::Net(NetError::Status(403)) => "forbidden",
         NvrError::Net(NetError::Status(_)) => "not_a_recorder",
@@ -68,28 +69,34 @@ pub struct Direct {
 }
 
 /// L'enregistreur ouvert : identifiants en mémoire le temps de la visite,
-/// canaux lus à l'ouverture, source d'image apprise par canal.
+/// canaux lus à l'ouverture, source d'image apprise par canal, et le client
+/// HTTP de l'ouverture, gardé pour tous les suivis (une connexion, un défi
+/// Digest : voir `RecorderHttp`).
 struct Session {
+    http: Arc<dyn CameraHttp>,
     base: String,
     creds: Credentials,
-    gate: Arc<AuthGate>,
+    guards: Guards,
     channels: Vec<Channel>,
     sources: Mutex<HashMap<u32, Source>>,
 }
 
-/// Portillons d'authentification (par enregistreur et identifiants, toute
-/// la vie de l'app), session ouverte, rafraîchissement en cours.
+/// Portillons d'authentification (par enregistreur et identifiants) et
+/// disjoncteurs (par enregistreur), toute la vie de l'app ; session ouverte,
+/// rafraîchissement en cours.
 #[derive(Default)]
 pub struct NvrState {
     gates: Mutex<HashMap<String, Arc<AuthGate>>>,
+    breakers: Mutex<HashMap<String, Arc<Breaker>>>,
     session: Mutex<Option<Arc<Session>>>,
     watch: Mutex<Option<CancellationToken>>,
 }
 
 impl NvrState {
-    fn gate(&self, base: &str, creds: &Credentials) -> Arc<AuthGate> {
-        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
-        gates.entry(nvr::gate_key(base, creds)).or_default().clone()
+    fn guards(&self, base: &str, creds: &Credentials) -> Guards {
+        let gate = self.gates.lock().unwrap_or_else(|e| e.into_inner()).entry(nvr::gate_key(base, creds)).or_default().clone();
+        let breaker = self.breakers.lock().unwrap_or_else(|e| e.into_inner()).entry(nvr::breaker_key(base)).or_default().clone();
+        Guards { gate, breaker }
     }
 
     /// Arrête le rafraîchissement en cours et rend le jeton du suivant.
@@ -120,11 +127,16 @@ impl NvrState {
 
 /// Ouvre l'enregistreur : la session précédente se ferme d'abord, puis
 /// identité et canaux sont lus (requêtes une à une, arrêt au premier refus).
-pub(crate) async fn open_with(state: &NvrState, http: &dyn CameraHttp, base: String, creds: Credentials) -> Result<Listing, String> {
+/// Disjoncteur ouvert : `paused`, sans requête et sans rien fermer
+/// (« Actualiser » ne contourne pas la pause).
+pub(crate) async fn open_with(state: &NvrState, http: Arc<dyn CameraHttp>, base: String, creds: Credentials) -> Result<Listing, String> {
+    let guards = state.guards(&base, &creds);
+    if guards.breaker.paused_for().is_some() {
+        return Err("paused".into());
+    }
     state.close();
-    let gate = state.gate(&base, &creds);
-    let listing = nvr::list(http, &base, &creds, &gate).await.map_err(|e| nvr_code(&e).to_string())?;
-    let session = Session { base, creds, gate, channels: listing.channels.clone(), sources: Mutex::new(HashMap::new()) };
+    let listing = nvr::list(http.as_ref(), &base, &creds, &guards).await.map_err(|e| nvr_code(&e).to_string())?;
+    let session = Session { http, base, creds, guards, channels: listing.channels.clone(), sources: Mutex::new(HashMap::new()) };
     *state.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(session));
     Ok(listing)
 }
@@ -143,12 +155,17 @@ pub(crate) fn failure_message(channel: u32, e: &NvrError) -> String {
     serde_json::json!({ "channel": channel, "error": nvr_code(e) }).to_string()
 }
 
-/// Rafraîchit la session ouverte jusqu'à l'arrêt ou au remplacement (`Ok`) ;
-/// un refus d'authentification rend son code. `send` rend `Err` quand le
-/// webview n'est plus là : tout s'arrête.
+/// Pause du disjoncteur vers le front, en JSON : secondes restantes,
+/// arrondies au-dessus.
+pub(crate) fn pause_message(retry_in: Duration) -> String {
+    serde_json::json!({ "paused": retry_in.as_millis().div_ceil(1000) as u64 }).to_string()
+}
+
+/// Rafraîchit la session ouverte, avec son client, jusqu'à l'arrêt ou au
+/// remplacement (`Ok`) ; un refus d'authentification rend son code. `send`
+/// rend `Err` quand le webview n'est plus là : tout s'arrête.
 pub(crate) async fn watch_with(
     state: &NvrState,
-    http: &dyn CameraHttp,
     focus: Option<u32>,
     mut send: impl FnMut(InvokeResponseBody) -> Result<(), ()> + Send,
 ) -> Result<(), String> {
@@ -157,12 +174,13 @@ pub(crate) async fn watch_with(
         state.stop();
         return Err("not_found".into());
     };
-    let target = Target { http, base: &s.base, creds: &s.creds, gate: &s.gate, sources: &s.sources };
+    let target = Target { http: s.http.as_ref(), base: &s.base, creds: &s.creds, guards: &s.guards, sources: &s.sources };
     let gone = token.clone();
     nvr::watch(&target, &s.channels, focus, token, |e| {
         let msg = match e {
             Event::Frame { channel, jpeg } => InvokeResponseBody::Raw(frame_message(channel, &jpeg)),
             Event::Failed { channel, error } => InvokeResponseBody::Json(failure_message(channel, &error)),
+            Event::Paused { retry_in } => InvokeResponseBody::Json(pause_message(retry_in)),
         };
         if send(msg).is_err() {
             gone.cancel();
@@ -196,16 +214,15 @@ pub async fn cmd_nvr_open(
         }
         (None, None) => return Err("not_found".into()),
     };
-    open_with(&nvr, &ReqwestCameraHttp::new(HTTP_TIMEOUT), base, creds).await
+    open_with(&nvr, Arc::new(RecorderHttp::new(HTTP_TIMEOUT)), base, creds).await
 }
 
 /// Rafraîchit la mosaïque (`focus` absent) ou un canal agrandi, jusqu'à
 /// l'arrêt ; ne rend la main qu'à la fin. Images en octets bruts (voir
-/// `frame_message`), échecs par canal en JSON.
+/// `frame_message`), échecs par canal et pause en JSON.
 #[tauri::command]
 pub async fn cmd_nvr_watch(focus: Option<u32>, on_frame: IpcChannel<InvokeResponseBody>, nvr: State<'_, NvrState>) -> Result<(), String> {
-    let http = ReqwestCameraHttp::new(HTTP_TIMEOUT);
-    watch_with(&nvr, &http, focus, move |m| on_frame.send(m).map_err(|_| ())).await
+    watch_with(&nvr, focus, move |m| on_frame.send(m).map_err(|_| ())).await
 }
 
 #[tauri::command]
@@ -253,6 +270,9 @@ mod tests {
         assert_eq!(nvr_code(&NetError::Unreachable("http://192.0.2.40".into()).into()), "unreachable");
         assert_eq!(nvr_code(&NetError::Status(403).into()), "forbidden");
         assert_eq!(failure_message(3, &NvrError::NoPicture), r#"{"channel":3,"error":"no_picture"}"#);
+        assert_eq!(nvr_code(&NvrError::Paused(Duration::from_secs(3))), "paused");
+        // Secondes entières, arrondies au-dessus : jamais « 0 s » tant que la pause dure.
+        assert_eq!(pause_message(Duration::from_millis(29_200)), r#"{"paused":30}"#);
     }
 
     #[test]
@@ -263,8 +283,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn open_then_watch_streams_frames_and_failures() {
         let state = NvrState::default();
-        let http = recorder();
-        let listing = open_with(&state, &http, BASE.into(), creds("pw")).await.unwrap();
+        let http = Arc::new(recorder());
+        let listing = open_with(&state, http.clone(), BASE.into(), creds("pw")).await.unwrap();
         assert_eq!(listing.channels.len(), 2);
         let sent = Arc::new(Mutex::new(Vec::new()));
         let seen = sent.clone();
@@ -274,7 +294,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(6)).await;
             s2.stop();
         });
-        let r = watch_with(&state, &http, None, move |m| {
+        let r = watch_with(&state, None, move |m| {
             seen.lock().unwrap().push(match m {
                 InvokeResponseBody::Raw(b) => format!("raw {:?}", &b[..4]),
                 InvokeResponseBody::Json(j) => j,
@@ -292,31 +312,80 @@ mod tests {
     #[tokio::test]
     async fn two_refusals_lock_these_credentials_until_others_are_given() {
         let state = NvrState::default();
-        let refused = FakeHttp::new().on(Method::Get, "/", 401, "");
-        assert_eq!(open_with(&state, &refused, BASE.into(), creds("bad")).await, Err("auth_failed".to_string()));
-        assert_eq!(open_with(&state, &refused, BASE.into(), creds("bad")).await, Err("auth_failed".to_string()));
-        assert_eq!(open_with(&state, &refused, BASE.into(), creds("bad")).await, Err("auth_locked".to_string()));
+        let refused = Arc::new(FakeHttp::new().on(Method::Get, "/", 401, ""));
+        assert_eq!(open_with(&state, refused.clone(), BASE.into(), creds("bad")).await, Err("auth_failed".to_string()));
+        assert_eq!(open_with(&state, refused.clone(), BASE.into(), creds("bad")).await, Err("auth_failed".to_string()));
+        assert_eq!(open_with(&state, refused.clone(), BASE.into(), creds("bad")).await, Err("auth_locked".to_string()));
         assert_eq!(refused.requests().len(), 2);
         // Un autre mot de passe : un autre essai.
-        assert!(open_with(&state, &recorder(), BASE.into(), creds("good")).await.is_ok());
+        assert!(open_with(&state, Arc::new(recorder()), BASE.into(), creds("good")).await.is_ok());
         // Un refus ferme la session précédente.
         assert!(state.current().is_some());
-        let _ = open_with(&state, &refused, BASE.into(), creds("other")).await;
+        let _ = open_with(&state, refused.clone(), BASE.into(), creds("other")).await;
         assert!(state.current().is_none());
     }
 
     #[tokio::test]
     async fn watch_without_an_open_recorder_is_not_found() {
         let state = NvrState::default();
-        assert_eq!(watch_with(&state, &FakeHttp::new(), None, |_| Ok(())).await, Err("not_found".to_string()));
+        assert_eq!(watch_with(&state, None, |_| Ok(())).await, Err("not_found".to_string()));
     }
 
     #[tokio::test]
     async fn a_gone_webview_stops_the_watch() {
         let state = NvrState::default();
-        let http = recorder();
-        open_with(&state, &http, BASE.into(), creds("pw")).await.unwrap();
-        let r = tokio::time::timeout(Duration::from_secs(5), watch_with(&state, &http, Some(1), |_| Err(()))).await;
+        open_with(&state, Arc::new(recorder()), BASE.into(), creds("pw")).await.unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(5), watch_with(&state, Some(1), |_| Err(()))).await;
         assert_eq!(r.unwrap(), Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_recorder_pauses_and_refresh_does_not_get_around_it() {
+        let state = Arc::new(NvrState::default());
+        let up = Arc::new(recorder());
+        open_with(&state, up.clone(), BASE.into(), creds("pw")).await.unwrap();
+        // L'enregistreur se tait : on remplace le client de la session par un muet.
+        let down = Arc::new(FakeHttp::new());
+        state.session.lock().unwrap().as_mut().map(|s| Arc::get_mut(s).map(|s| s.http = down.clone()));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let s2 = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            s2.stop();
+        });
+        watch_with(&state, None, move |m| {
+            if let InvokeResponseBody::Json(j) = m {
+                seen.lock().unwrap().push(j);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(down.requests().len(), 2);
+        assert_eq!(sent.lock().unwrap().clone(), vec![r#"{"paused":30}"#.to_string()]);
+        // « Actualiser » : refusé sans requête, et la session reste ouverte.
+        let before = up.requests().len();
+        assert_eq!(open_with(&state, up.clone(), BASE.into(), creds("pw")).await, Err("paused".to_string()));
+        assert_eq!(up.requests().len(), before);
+        assert!(state.current().is_some());
+        // Même avec d'autres identifiants : la pause est celle de l'appareil.
+        assert_eq!(open_with(&state, up.clone(), BASE.into(), creds("autre")).await, Err("paused".to_string()));
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(open_with(&state, up.clone(), BASE.into(), creds("pw")).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_watch_uses_the_client_of_the_open_session() {
+        let state = Arc::new(NvrState::default());
+        let http = Arc::new(recorder());
+        open_with(&state, http.clone(), BASE.into(), creds("pw")).await.unwrap();
+        let s2 = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            s2.stop();
+        });
+        watch_with(&state, None, |_| Ok(())).await.unwrap();
+        assert!(http.requests().iter().any(|r| r.url.ends_with("/picture")));
     }
 }

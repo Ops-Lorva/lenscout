@@ -55,6 +55,7 @@ export const CODES = [
   'no_picture',
   'forbidden',
   'internal',
+  'paused',
 ] as const;
 
 /** Clé i18n (sous l'espace de la page appelante) d'une erreur de commande ; un code inconnu reçoit le libellé générique. */

@@ -26,6 +26,7 @@
   "channelNamed": "{n} · {name}",
   "online": "Online",
   "offline": "Offline",
+  "paused": "{s, plural, =0 {Paused — retrying…} other {Paused — retrying in # s}}",
   "channels": "{count, plural, one {# channel} other {# channels}}",
   "noChannels": "No channels",
   "closed": "No NVR open",
@@ -42,9 +43,10 @@
     "empty_field": "Empty field",
     "forbidden": "Access denied for this account",
     "internal": "Internal error",
-    "no_picture": "No image",
+    "no_picture": "Image unavailable",
     "not_a_recorder": "Not a Hikvision recorder",
     "not_found": "NVR not found",
+    "paused": "Paused: retrying soon",
     "unreachable": "Unreachable",
     "unknown": "Error"
   }

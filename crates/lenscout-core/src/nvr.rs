@@ -14,35 +14,42 @@
 //! Les canaux analogiques (`/ISAPI/System/Video/inputs/channels`, DVR) sont
 //! lus d'après la documentation ISAPI, NON VÉRIFIÉ sur un vrai DVR.
 //!
-//! L'enregistreur est du matériel ancien, en production : peu de requêtes,
-//! étalées, deux à la fois au plus, délais courts, et jamais plus de
-//! `MAX_AUTH_FAILURES` refus d'authentification d'affilée (Hikvision
-//! verrouille le compte après quelques échecs, le bon mot de passe compris).
+//! L'enregistreur est du matériel ancien, en production. Le même
+//! DS-9616NI-ST a cessé de répondre après ~25 s d'une mosaïque à deux
+//! requêtes en parallèle, 16 canaux toutes les 5 s, trois connexions par
+//! image : hypothèse, son petit serveur web saturait. D'où : une requête à
+//! la fois, sur une connexion gardée (`http_client::RecorderHttp`), une
+//! image toutes les `MOSAIC_GAP` au plus, les canaux sans image laissés une
+//! minute, un disjoncteur (`Breaker`) qui se tait dès que l'enregistreur ne
+//! répond plus, et jamais plus de `MAX_AUTH_FAILURES` refus
+//! d'authentification d'affilée (Hikvision verrouille le compte après
+//! quelques échecs, le bon mot de passe compris).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::StreamExt;
-use futures_util::stream::FuturesUnordered;
 use serde::Serialize;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::transport::{CameraHttp, Credentials, HttpRequest, Method, NetError};
 
-/// Une image par canal toutes les 5 s dans la mosaïque.
-pub const MOSAIC_EVERY: Duration = Duration::from_secs(5);
-/// Deux images par seconde pour le canal agrandi.
-pub const FOCUS_EVERY: Duration = Duration::from_millis(500);
-/// Requêtes simultanées au plus dans la mosaïque (une seule en agrandi).
-pub const MOSAIC_PARALLEL: usize = 2;
-/// Après un échec (canal muet, image refusée), le canal attend avant un
-/// nouvel essai : un canal en panne ne doit pas occuper l'enregistreur.
-const MOSAIC_RETRY: Duration = Duration::from_secs(15);
-const FOCUS_RETRY: Duration = Duration::from_secs(2);
+/// Mosaïque : une image toutes les 1,25 s, quel que soit le nombre de
+/// canaux ; un tour de 16 canaux prend 20 s, un tour de 4 canaux 5 s.
+pub const MOSAIC_GAP: Duration = Duration::from_millis(1250);
+/// Une image par seconde pour le canal agrandi (la mosaïque est arrêtée).
+pub const FOCUS_EVERY: Duration = Duration::from_secs(1);
+/// Un canal sans image (refus, 404, pas un JPEG) attend une minute avant
+/// l'essai suivant, sur l'URL suivante : il n'occupe pas l'enregistreur.
+pub const NO_PICTURE_RETRY: Duration = Duration::from_secs(60);
+/// Échecs réseau d'affilée (tous canaux confondus) qui ouvrent le disjoncteur.
+pub const BREAKER_FAILURES: u32 = 2;
+/// Première pause du disjoncteur, doublée à chaque essai raté, plafonnée.
+pub const BREAKER_FIRST_PAUSE: Duration = Duration::from_secs(30);
+pub const BREAKER_MAX_PAUSE: Duration = Duration::from_secs(300);
 /// Délai maximal d'une requête, défi Digest compris.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 /// Refus d'authentification d'affilée tolérés sur un même enregistreur.
@@ -64,6 +71,65 @@ impl AuthGate {
     fn succeeded(&self) {
         self.0.store(0, Ordering::SeqCst);
     }
+}
+
+#[derive(Default, Debug)]
+struct BreakerState {
+    failures: u32,
+    /// Dernière pause infligée ; `None` tant qu'un succès l'a effacée.
+    pause: Option<Duration>,
+    until: Option<Instant>,
+}
+
+/// Disjoncteur d'un enregistreur : après `BREAKER_FAILURES` échecs réseau
+/// d'affilée (connexion impossible, délai dépassé, connexion coupée), plus
+/// AUCUNE requête pendant `BREAKER_FIRST_PAUSE`. La pause passée, une seule
+/// requête d'essai (les requêtes partent une à une) : un échec rouvre la
+/// pause, doublée jusqu'à `BREAKER_MAX_PAUSE` ; un succès remet tout à zéro.
+/// Un enregistreur qui ne répond plus est sans doute saturé : insister
+/// l'empêcherait de s'en remettre. Le disjoncteur vit plus longtemps qu'un
+/// suivi : ni l'agrandi ni « Actualiser » ne le contournent.
+#[derive(Default, Debug)]
+pub struct Breaker(Mutex<BreakerState>);
+
+impl Breaker {
+    fn state(&self) -> std::sync::MutexGuard<'_, BreakerState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Temps restant de la pause en cours.
+    pub fn paused_for(&self) -> Option<Duration> {
+        let until = self.state().until?;
+        let now = Instant::now();
+        (until > now).then(|| until - now)
+    }
+
+    fn failed(&self) {
+        let mut s = self.state();
+        s.failures += 1;
+        if s.failures >= BREAKER_FAILURES {
+            let pause = s.pause.map_or(BREAKER_FIRST_PAUSE, |p| (p * 2).min(BREAKER_MAX_PAUSE));
+            s.pause = Some(pause);
+            s.until = Some(Instant::now() + pause);
+        }
+    }
+
+    fn succeeded(&self) {
+        *self.state() = BreakerState::default();
+    }
+}
+
+/// Ce qui protège un enregistreur : le portillon des identifiants essayés et
+/// le disjoncteur de l'appareil.
+#[derive(Default, Debug, Clone)]
+pub struct Guards {
+    pub gate: Arc<AuthGate>,
+    pub breaker: Arc<Breaker>,
+}
+
+/// Clé du disjoncteur : l'enregistreur seul, quels que soient les identifiants.
+pub fn breaker_key(base: &str) -> String {
+    base.trim_end_matches('/').to_ascii_lowercase()
 }
 
 /// Clé du portillon : l'enregistreur et les identifiants essayés (le mot de
@@ -94,6 +160,9 @@ pub enum NvrError {
     /// Aucune des URL d'image n'a rendu un JPEG (statut de la dernière).
     #[error("image indisponible")]
     NoPicture,
+    /// Disjoncteur ouvert : rien n'est parti ; reste de la pause.
+    #[error("enregistreur en pause")]
+    Paused(Duration),
     #[error(transparent)]
     Net(#[from] NetError),
 }
@@ -154,21 +223,36 @@ fn blocks<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
     out
 }
 
-/// `GET` sous le portillon : un 401 (ou le refus du client réel) compte un
-/// échec et arrête l'appelant ; toute autre réponse remet le compte à zéro.
-async fn get(http: &dyn CameraHttp, url: String, creds: &Credentials, gate: &AuthGate) -> Result<(u16, Vec<u8>), NvrError> {
+/// `GET` sous le disjoncteur et le portillon. Disjoncteur ouvert : rien ne
+/// part. Un échec réseau compte pour le disjoncteur, toute réponse le remet
+/// à zéro. Un 401 (ou le refus du client réel) compte un échec au portillon
+/// et arrête l'appelant ; toute autre réponse remet son compte à zéro.
+async fn get(http: &dyn CameraHttp, url: String, creds: &Credentials, guards: &Guards) -> Result<(u16, Vec<u8>), NvrError> {
+    let (gate, breaker) = (&guards.gate, &guards.breaker);
+    if let Some(left) = breaker.paused_for() {
+        return Err(NvrError::Paused(left));
+    }
     if !gate.allowed() {
         return Err(NvrError::Locked);
     }
     let req = HttpRequest { method: Method::Get, url, body: None, content_type: None };
     let resp = match tokio::time::timeout(REQUEST_TIMEOUT, http.send(req, Some(creds))).await {
-        Err(_) => return Err(NetError::Timeout.into()),
+        Err(_) => {
+            breaker.failed();
+            return Err(NetError::Timeout.into());
+        }
+        Ok(Err(e @ (NetError::Timeout | NetError::Unreachable(_) | NetError::Io(_)))) => {
+            breaker.failed();
+            return Err(e.into());
+        }
         Ok(Err(NetError::Auth)) => {
+            breaker.succeeded();
             gate.failed();
             return Err(NvrError::Auth);
         }
         Ok(r) => r?,
     };
+    breaker.succeeded();
     if resp.status == 401 {
         gate.failed();
         return Err(NvrError::Auth);
@@ -183,14 +267,14 @@ fn url(base: &str, path: &str) -> String {
 
 /// Liste optionnelle : 200 rend le corps, un refus ou une absence (403,
 /// 404…) rend `None` — un vieux firmware n'a pas tout.
-async fn optional(http: &dyn CameraHttp, base: &str, path: &str, creds: &Credentials, gate: &AuthGate) -> Result<Option<String>, NvrError> {
+async fn optional(http: &dyn CameraHttp, base: &str, path: &str, creds: &Credentials, gate: &Guards) -> Result<Option<String>, NvrError> {
     let (status, body) = get(http, url(base, path), creds, gate).await?;
     Ok((status == 200).then(|| String::from_utf8_lossy(&body).into_owned()))
 }
 
 /// Identité et canaux, requêtes une à une : `deviceInfo` d'abord, qui
 /// arrête tout au premier refus (un seul essai d'authentification perdu).
-pub async fn list(http: &dyn CameraHttp, base: &str, creds: &Credentials, gate: &AuthGate) -> Result<Listing, NvrError> {
+pub async fn list(http: &dyn CameraHttp, base: &str, creds: &Credentials, gate: &Guards) -> Result<Listing, NvrError> {
     let (status, body) = get(http, url(base, "/ISAPI/System/deviceInfo"), creds, gate).await?;
     let xml = String::from_utf8_lossy(&body);
     if status == 403 {
@@ -234,61 +318,63 @@ pub async fn list(http: &dyn CameraHttp, base: &str, creds: &Credentials, gate: 
     Ok(Listing { info, channels })
 }
 
-/// D'où vient l'image d'un canal.
+/// Chemin ISAPI d'une image.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Source {
+pub enum Via {
     /// `ContentMgmt/StreamingProxy` : numéroté comme `InputProxy`, donc juste
     /// pour un canal IP même sur un enregistreur hybride.
     Proxy,
     Streaming,
 }
 
-/// URL d'image du flux principal (`<N>01`).
+/// D'où vient l'image d'un canal : chemin et flux, principal (`<N>01`) ou
+/// secondaire (`<N>02`). Hypothèse : un vieil enregistreur ne sait pas
+/// toujours tirer une image fixe du flux principal d'une caméra récente
+/// (codec, résolution), quand le secondaire passe.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Source {
+    pub via: Via,
+    pub sub: bool,
+}
+
 fn picture_url(base: &str, channel: u32, source: Source) -> String {
-    let path = match source {
-        Source::Proxy => "/ISAPI/ContentMgmt/StreamingProxy/channels",
-        Source::Streaming => "/ISAPI/Streaming/channels",
+    let path = match source.via {
+        Via::Proxy => "/ISAPI/ContentMgmt/StreamingProxy/channels",
+        Via::Streaming => "/ISAPI/Streaming/channels",
     };
-    url(base, &format!("{path}/{channel}01/picture"))
+    let stream = if source.sub { 2 } else { 1 };
+    url(base, &format!("{path}/{channel}0{stream}/picture"))
 }
 
-/// Ordre d'essai : la source qui a déjà marché d'abord, puis les autres.
-fn sources(kind: ChannelKind, known: Option<Source>) -> Vec<Source> {
-    let all: &[Source] = match kind {
-        ChannelKind::Ip => &[Source::Proxy, Source::Streaming],
-        ChannelKind::Analog => &[Source::Streaming],
+/// Sources essayées tour à tour, une par essai : flux principal par chaque
+/// chemin, puis flux secondaire.
+fn rotation(kind: ChannelKind) -> Vec<Source> {
+    let vias: &[Via] = match kind {
+        ChannelKind::Ip => &[Via::Proxy, Via::Streaming],
+        ChannelKind::Analog => &[Via::Streaming],
     };
-    let mut out: Vec<Source> = known.into_iter().filter(|k| all.contains(k)).collect();
-    out.extend(all.iter().copied().filter(|s| Some(*s) != known));
-    out
+    [false, true].iter().flat_map(|&sub| vias.iter().map(move |&via| Source { via, sub })).collect()
 }
 
-/// Image fixe d'un canal : essaie les sources dans l'ordre, s'arrête au
-/// premier JPEG (rendu avec sa source, à retenir) ou au premier refus
-/// d'authentification.
-pub async fn picture(
-    http: &dyn CameraHttp,
-    base: &str,
-    creds: &Credentials,
-    gate: &AuthGate,
-    channel: &Channel,
-    known: Option<Source>,
-) -> Result<(Bytes, Source), NvrError> {
-    for source in sources(channel.kind, known) {
-        let (status, body) = get(http, picture_url(base, channel.id, source), creds, gate).await?;
-        if status == 200 && body.starts_with(&[0xFF, 0xD8]) {
-            return Ok((Bytes::from(body), source));
-        }
+/// Image fixe d'un canal par UNE requête sur `source`.
+pub async fn picture(http: &dyn CameraHttp, base: &str, creds: &Credentials, guards: &Guards, channel: u32, source: Source) -> Result<Bytes, NvrError> {
+    let (status, body) = get(http, picture_url(base, channel, source), creds, guards).await?;
+    if status == 200 && body.starts_with(&[0xFF, 0xD8]) {
+        return Ok(Bytes::from(body));
     }
     Err(NvrError::NoPicture)
 }
 
-/// Ce que la boucle remonte, canal par canal.
+/// Ce que la boucle remonte.
 #[derive(Debug)]
 pub enum Event {
     Frame { channel: u32, jpeg: Bytes },
-    /// L'erreur d'un canal ; les autres continuent.
+    /// Pas d'image pour ce canal (l'enregistreur a répondu) ; les autres
+    /// continuent.
     Failed { channel: u32, error: NvrError },
+    /// Disjoncteur ouvert : plus rien ne part avant `retry_in`. Un état de
+    /// l'enregistreur, pas d'un canal : les vignettes gardent leur image.
+    Paused { retry_in: Duration },
 }
 
 /// L'enregistreur visé et ce qu'on en a appris (source d'image par canal).
@@ -296,16 +382,17 @@ pub struct Target<'a> {
     pub http: &'a dyn CameraHttp,
     pub base: &'a str,
     pub creds: &'a Credentials,
-    pub gate: &'a AuthGate,
+    pub guards: &'a Guards,
     pub sources: &'a Mutex<HashMap<u32, Source>>,
 }
 
-/// Rafraîchit les images jusqu'à l'annulation (`Ok`). Mosaïque (`focus`
-/// absent) : chaque canal non hors ligne toutes les `MOSAIC_EVERY`, départs
-/// étalés sur la période, `MOSAIC_PARALLEL` requêtes à la fois. Agrandi : le
-/// seul canal `focus`, toutes les `FOCUS_EVERY`, une requête à la fois. Un
-/// refus d'authentification arrête tout (`Err`) ; une autre erreur ne touche
-/// que son canal, réessayé plus tard.
+/// Rafraîchit les images jusqu'à l'annulation (`Ok`), une requête à la fois.
+/// Mosaïque (`focus` absent) : les canaux non hors ligne tour à tour, une
+/// image toutes les `MOSAIC_GAP`. Agrandi : le seul canal `focus`, toutes les
+/// `FOCUS_EVERY`. Un canal sans image attend `NO_PICTURE_RETRY` et passe à
+/// la source suivante ; un échec réseau ne touche aucune vignette, il compte
+/// pour le disjoncteur, dont la pause suspend tout. Un refus
+/// d'authentification arrête tout (`Err`).
 pub async fn watch(
     target: &Target<'_>,
     channels: &[Channel],
@@ -317,62 +404,77 @@ pub async fn watch(
         Some(id) => channels.iter().filter(|c| c.id == id).collect(),
         None => channels.iter().filter(|c| c.online != Some(false)).collect(),
     };
-    let (period, retry, parallel) = match focus {
-        Some(_) => (FOCUS_EVERY, FOCUS_RETRY, 1),
-        None => (MOSAIC_EVERY, MOSAIC_RETRY, MOSAIC_PARALLEL),
-    };
-    let n = list.len().max(1) as u32;
+    if list.is_empty() {
+        cancel.cancelled().await;
+        return Ok(());
+    }
+    let gap = if focus.is_some() { FOCUS_EVERY } else { MOSAIC_GAP };
+    let period = gap * list.len() as u32;
     let start = Instant::now();
-    let mut due: Vec<Instant> = (0..list.len()).map(|i| start + period * i as u32 / n).collect();
-    let mut busy = vec![false; list.len()];
-    let mut inflight = FuturesUnordered::new();
+    let mut due: Vec<Instant> = (0..list.len()).map(|i| start + gap * i as u32).collect();
+    // Prochain essai de chaque canal dans `rotation`, tant qu'aucune source
+    // ne lui est connue ; `None` : pas encore essayé.
+    let mut cursor: Vec<Option<usize>> = vec![None; list.len()];
+    // Source qui a marché en dernier ici, ou départ des canaux jamais
+    // essayés : un chemin refusé à l'un ne l'est sans doute pas qu'à lui.
+    let mut hint: Option<Source> = target.sources.lock().unwrap_or_else(|e| e.into_inner()).values().next().copied();
+    let mut first_try = 0usize;
+    let mut not_before = start;
     loop {
-        let now = Instant::now();
-        while inflight.len() < parallel {
-            let Some(i) = (0..list.len()).filter(|&i| !busy[i] && due[i] <= now).min_by_key(|&i| due[i]) else { break };
-            busy[i] = true;
-            let ch = list[i];
-            let known = target.sources.lock().unwrap_or_else(|e| e.into_inner()).get(&ch.id).copied();
-            inflight.push(async move {
-                let started = Instant::now();
-                (i, started, picture(target.http, target.base, target.creds, target.gate, ch, known).await)
-            });
+        if let Some(retry_in) = target.guards.breaker.paused_for() {
+            on_event(Event::Paused { retry_in });
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(retry_in) => continue,
+            }
         }
-        // Plus de place : seule une réponse peut relancer la boucle (sinon une
-        // échéance déjà passée la ferait tourner à vide).
-        let next = match inflight.len() < parallel {
-            true => (0..list.len()).filter(|&i| !busy[i]).map(|i| due[i]).min(),
-            false => None,
-        };
+        let i = (0..list.len()).min_by_key(|&i| due[i]).unwrap_or(0);
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
-            Some((i, started, r)) = inflight.next(), if !inflight.is_empty() => {
-                busy[i] = false;
-                let channel = list[i].id;
-                match r {
-                    Ok((jpeg, source)) => {
-                        target.sources.lock().unwrap_or_else(|e| e.into_inner()).insert(channel, source);
-                        due[i] = started + period;
-                        on_event(Event::Frame { channel, jpeg });
-                    }
-                    Err(e @ (NvrError::Auth | NvrError::Locked)) => return Err(e),
-                    Err(error) => {
-                        due[i] = Instant::now() + retry;
-                        on_event(Event::Failed { channel, error });
-                    }
-                }
-            }
-            _ = sleep_until(next) => {}
+            _ = tokio::time::sleep_until(due[i].max(not_before)) => {}
         }
-    }
-}
-
-/// Attend `at`, ou pour toujours sans échéance.
-async fn sleep_until(at: Option<Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
+        let ch = list[i];
+        let options = rotation(ch.kind);
+        let known = target.sources.lock().unwrap_or_else(|e| e.into_inner()).get(&ch.id).copied();
+        let k = match (known, cursor[i]) {
+            (Some(s), _) => options.iter().position(|o| *o == s).unwrap_or(0),
+            (None, Some(k)) => k % options.len(),
+            (None, None) => hint.and_then(|h| options.iter().position(|o| *o == h)).unwrap_or(first_try % options.len()),
+        };
+        let source = options[k];
+        let started = Instant::now();
+        not_before = started + gap;
+        let r = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            r = picture(target.http, target.base, target.creds, target.guards, ch.id, source) => r,
+        };
+        match r {
+            Ok(jpeg) => {
+                target.sources.lock().unwrap_or_else(|e| e.into_inner()).insert(ch.id, source);
+                hint = Some(source);
+                due[i] = started + period;
+                on_event(Event::Frame { channel: ch.id, jpeg });
+            }
+            Err(e @ (NvrError::Auth | NvrError::Locked)) => return Err(e),
+            // Disjoncteur ouvert entre-temps : le canal garde son tour.
+            Err(NvrError::Paused(_)) => {}
+            Err(NvrError::Net(_)) => due[i] = started + period,
+            Err(error) => {
+                target.sources.lock().unwrap_or_else(|e| e.into_inner()).remove(&ch.id);
+                cursor[i] = Some(k + 1);
+                if hint.is_none() && known.is_none() {
+                    first_try = first_try.max(k + 1);
+                }
+                if hint == Some(source) {
+                    hint = None;
+                }
+                due[i] = Instant::now() + NO_PICTURE_RETRY;
+                on_event(Event::Failed { channel: ch.id, error });
+            }
+        }
     }
 }
 
@@ -448,7 +550,7 @@ mod tests {
             .on(Method::Get, "/ISAPI/ContentMgmt/InputProxy/channels/status", 200, STATUS)
             .on(Method::Get, "/ISAPI/ContentMgmt/InputProxy/channels", 200, CHANNELS)
             .on(Method::Get, "/ISAPI/System/Video/inputs/channels", 403, "");
-        let l = list(&http, BASE, &creds(), &AuthGate::default()).await.unwrap();
+        let l = list(&http, BASE, &creds(), &guards()).await.unwrap();
         assert_eq!(l.info.model.as_deref(), Some("DS-9616NI-ST"));
         assert_eq!(l.info.firmware.as_deref(), Some("V3.4.3"));
         assert_eq!(
@@ -470,7 +572,7 @@ mod tests {
             .on(Method::Get, "/ISAPI/System/deviceInfo", 200, DEVICE_INFO)
             .on(Method::Get, "/ISAPI/ContentMgmt/InputProxy/channels", 404, "")
             .on(Method::Get, "/ISAPI/System/Video/inputs/channels", 200, ANALOG);
-        let l = list(&http, BASE, &creds(), &AuthGate::default()).await.unwrap();
+        let l = list(&http, BASE, &creds(), &guards()).await.unwrap();
         assert_eq!(
             l.channels,
             vec![
@@ -484,7 +586,7 @@ mod tests {
 
     #[tokio::test]
     async fn listing_stops_at_the_first_refusal() {
-        let gate = AuthGate::default();
+        let gate = guards();
         let http = FakeHttp::new().on(Method::Get, "/ISAPI/", 401, "");
         assert!(matches!(list(&http, BASE, &creds(), &gate).await, Err(NvrError::Auth)));
         assert_eq!(http.requests().len(), 1);
@@ -496,13 +598,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_success_resets_the_refusal_count() {
-        let gate = AuthGate::default();
+        let gate = guards();
         let refused = FakeHttp::new().on(Method::Get, "/ISAPI/", 401, "");
         let _ = list(&refused, BASE, &creds(), &gate).await;
         let ok = FakeHttp::new().on(Method::Get, "/ISAPI/System/deviceInfo", 200, DEVICE_INFO).on(Method::Get, "/ISAPI/", 404, "");
         list(&ok, BASE, &creds(), &gate).await.unwrap();
         let _ = list(&refused, BASE, &creds(), &gate).await;
-        assert!(gate.allowed());
+        assert!(gate.gate.allowed());
     }
 
     #[test]
@@ -519,88 +621,148 @@ mod tests {
     #[tokio::test]
     async fn something_else_than_a_recorder_is_refused() {
         let http = FakeHttp::new().on(Method::Get, "/ISAPI/System/deviceInfo", 200, "<html>box</html>");
-        assert!(matches!(list(&http, BASE, &creds(), &AuthGate::default()).await, Err(NvrError::NotARecorder)));
+        assert!(matches!(list(&http, BASE, &creds(), &guards()).await, Err(NvrError::NotARecorder)));
         let http = FakeHttp::new().on(Method::Get, "/", 404, "");
-        assert!(matches!(list(&http, BASE, &creds(), &AuthGate::default()).await, Err(NvrError::NotARecorder)));
+        assert!(matches!(list(&http, BASE, &creds(), &guards()).await, Err(NvrError::NotARecorder)));
     }
 
-    #[tokio::test]
-    async fn picture_falls_back_to_the_second_url_and_remembers_it() {
-        let http = FakeHttp::new()
-            .on(Method::Get, "/ISAPI/ContentMgmt/StreamingProxy/", 403, "")
-            .on(Method::Get, "/ISAPI/Streaming/channels/701/picture", 200, jpeg());
-        let (img, source) = picture(&http, BASE, &creds(), &AuthGate::default(), &ip(7, Some(true)), None).await.unwrap();
-        assert_eq!(&img[..], &jpeg()[..]);
-        assert_eq!(source, Source::Streaming);
-        let urls: Vec<_> = http.requests().into_iter().map(|r| r.url).collect();
+    #[test]
+    fn rotation_tries_main_streams_then_sub_streams() {
+        let ip_list = rotation(ChannelKind::Ip);
+        let urls: Vec<String> = ip_list.iter().map(|s| picture_url(BASE, 7, *s)).collect();
         assert_eq!(
             urls,
             vec![
                 "http://192.0.2.40/ISAPI/ContentMgmt/StreamingProxy/channels/701/picture",
                 "http://192.0.2.40/ISAPI/Streaming/channels/701/picture",
+                "http://192.0.2.40/ISAPI/ContentMgmt/StreamingProxy/channels/702/picture",
+                "http://192.0.2.40/ISAPI/Streaming/channels/702/picture",
             ]
         );
-        // La source retenue passe en premier : une seule requête.
-        let http = FakeHttp::new().on(Method::Get, "/ISAPI/Streaming/channels/701/picture", 200, jpeg());
-        picture(&http, BASE, &creds(), &AuthGate::default(), &ip(7, None), Some(Source::Streaming)).await.unwrap();
-        assert_eq!(http.requests().len(), 1);
+        let analog: Vec<String> = rotation(ChannelKind::Analog).iter().map(|s| picture_url(BASE, 1, *s)).collect();
+        assert_eq!(analog, vec!["http://192.0.2.40/ISAPI/Streaming/channels/101/picture", "http://192.0.2.40/ISAPI/Streaming/channels/102/picture"]);
     }
 
     #[tokio::test]
-    async fn analog_channels_use_the_streaming_url_only() {
+    async fn picture_is_one_request_on_one_url() {
         let http = FakeHttp::new().on(Method::Get, "/ISAPI/Streaming/channels/101/picture", 200, "pas une image");
-        let ch = Channel { id: 1, kind: ChannelKind::Analog, name: None, online: None };
-        assert!(matches!(picture(&http, BASE, &creds(), &AuthGate::default(), &ch, None).await, Err(NvrError::NoPicture)));
+        let s = Source { via: Via::Streaming, sub: false };
+        assert!(matches!(picture(&http, BASE, &creds(), &guards(), 1, s).await, Err(NvrError::NoPicture)));
+        let http = FakeHttp::new().on(Method::Get, "/ISAPI/ContentMgmt/StreamingProxy/channels/702/picture", 200, jpeg());
+        let s = Source { via: Via::Proxy, sub: true };
+        assert_eq!(&picture(&http, BASE, &creds(), &guards(), 7, s).await.unwrap()[..], &jpeg()[..]);
         assert_eq!(http.requests().len(), 1);
     }
 
     #[tokio::test]
-    async fn picture_refusal_stops_without_trying_the_other_url() {
+    async fn picture_refusal_is_an_auth_error() {
         let http = FakeHttp::new().on(Method::Get, "/ISAPI/", 401, "");
-        assert!(matches!(picture(&http, BASE, &creds(), &AuthGate::default(), &ip(1, None), None).await, Err(NvrError::Auth)));
+        let s = Source { via: Via::Proxy, sub: false };
+        assert!(matches!(picture(&http, BASE, &creds(), &guards(), 1, s).await, Err(NvrError::Auth)));
         assert_eq!(http.requests().len(), 1);
     }
 
-    /// Faux enregistreur lent : compte les requêtes simultanées.
-    struct Slow {
+    #[tokio::test(start_paused = true)]
+    async fn breaker_pauses_after_two_network_failures_and_doubles_up_to_five_minutes() {
+        let b = Breaker::default();
+        assert_eq!(b.paused_for(), None);
+        b.failed();
+        assert_eq!(b.paused_for(), None);
+        b.failed();
+        assert_eq!(b.paused_for(), Some(Duration::from_secs(30)));
+        let mut pauses = Vec::new();
+        for _ in 0..6 {
+            tokio::time::advance(b.paused_for().unwrap()).await;
+            assert_eq!(b.paused_for(), None);
+            // Un seul essai : un échec suffit à rouvrir la pause, doublée.
+            b.failed();
+            pauses.push(b.paused_for().unwrap().as_secs());
+        }
+        assert_eq!(pauses, vec![60, 120, 240, 300, 300, 300]);
+        tokio::time::advance(Duration::from_secs(300)).await;
+        b.succeeded();
+        b.failed();
+        assert_eq!(b.paused_for(), None);
+        b.failed();
+        assert_eq!(b.paused_for(), Some(Duration::from_secs(30)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_is_silent_while_paused_and_only_network_failures_count() {
+        let g = guards();
+        let refused = FakeHttp::new().on(Method::Get, "/", 404, "");
+        // Une réponse, même 404, n'est pas un échec réseau.
+        for _ in 0..3 {
+            let _ = get(&refused, url(BASE, "/x"), &creds(), &g).await;
+        }
+        assert_eq!(g.breaker.paused_for(), None);
+        let down = FakeHttp::new();
+        for _ in 0..2 {
+            assert!(matches!(get(&down, url(BASE, "/x"), &creds(), &g).await, Err(NvrError::Net(_))));
+        }
+        assert!(matches!(get(&down, url(BASE, "/x"), &creds(), &g).await, Err(NvrError::Paused(_))));
+        assert_eq!(down.requests().len(), 2);
+    }
+
+    /// Réponse du faux enregistreur programmable.
+    type Reply = Result<(u16, Vec<u8>), fn() -> NetError>;
+    type Replier = Box<dyn Fn(&str, Instant) -> Reply + Send + Sync>;
+
+    /// Faux enregistreur : `reply(url, instant)` décide de chaque réponse ;
+    /// compte les requêtes simultanées et date chaque départ.
+    struct Recorder {
         delay: Duration,
-        status: u16,
+        reply: Replier,
         now: AtomicUsize,
         max: AtomicUsize,
         urls: Mutex<Vec<(Instant, String)>>,
     }
 
-    impl Slow {
-        fn new(delay: Duration, status: u16) -> Arc<Self> {
-            Arc::new(Slow { delay, status, now: AtomicUsize::new(0), max: AtomicUsize::new(0), urls: Mutex::new(Vec::new()) })
+    impl Recorder {
+        fn new(delay: Duration, reply: impl Fn(&str, Instant) -> Reply + Send + Sync + 'static) -> Arc<Self> {
+            Arc::new(Recorder { delay, reply: Box::new(reply), now: AtomicUsize::new(0), max: AtomicUsize::new(0), urls: Mutex::new(Vec::new()) })
+        }
+        fn images(delay: Duration) -> Arc<Self> {
+            Self::new(delay, |_, _| Ok((200, jpeg())))
         }
         fn count(&self, needle: &str) -> usize {
             self.urls.lock().unwrap().iter().filter(|(_, u)| u.contains(needle)).count()
         }
+        fn times(&self, needle: &str) -> Vec<Instant> {
+            self.urls.lock().unwrap().iter().filter(|(_, u)| u.contains(needle)).map(|(t, _)| *t).collect()
+        }
+        fn all(&self) -> Vec<(Instant, String)> {
+            self.urls.lock().unwrap().clone()
+        }
     }
 
     #[async_trait]
-    impl CameraHttp for Slow {
+    impl CameraHttp for Recorder {
         async fn send(&self, req: HttpRequest, _: Option<&Credentials>) -> Result<HttpResponse, NetError> {
             assert_eq!(req.method, Method::Get);
-            self.urls.lock().unwrap().push((Instant::now(), req.url.clone()));
+            let t = Instant::now();
+            self.urls.lock().unwrap().push((t, req.url.clone()));
             let n = self.now.fetch_add(1, Ordering::SeqCst) + 1;
             self.max.fetch_max(n, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
             self.now.fetch_sub(1, Ordering::SeqCst);
-            Ok(HttpResponse { status: self.status, headers: vec![], body: if self.status == 200 { jpeg() } else { vec![] } })
+            let (status, body) = (self.reply)(&req.url, t).map_err(|e| e())?;
+            Ok(HttpResponse { status, headers: vec![], body })
         }
         async fn stream(&self, _: HttpRequest, _: Option<&Credentials>) -> Result<(HttpResponse, ByteStream), NetError> {
             unreachable!()
         }
     }
 
+    fn guards() -> Guards {
+        Guards::default()
+    }
+
     /// Fait tourner `watch` `secs` secondes de temps virtuel ; rend les événements.
-    async fn run(http: &dyn CameraHttp, channels: &[Channel], focus: Option<u32>, secs: u64) -> (Result<(), NvrError>, Vec<Event>) {
+    async fn run_with(http: &dyn CameraHttp, g: &Guards, channels: &[Channel], focus: Option<u32>, secs: u64) -> (Result<(), NvrError>, Vec<(Instant, Event)>) {
         let creds = creds();
-        let gate = AuthGate::default();
         let sources = Mutex::new(HashMap::new());
-        let target = Target { http, base: BASE, creds: &creds, gate: &gate, sources: &sources };
+        let target = Target { http, base: BASE, creds: &creds, guards: g, sources: &sources };
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
         tokio::spawn(async move {
@@ -608,73 +770,190 @@ mod tests {
             stop.cancel();
         });
         let mut events = Vec::new();
-        let r = watch(&target, channels, focus, cancel, |e| events.push(e)).await;
+        let r = watch(&target, channels, focus, cancel, |e| events.push((Instant::now(), e))).await;
         (r, events)
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn mosaic_refreshes_each_channel_every_five_seconds_two_at_a_time() {
-        let http = Slow::new(Duration::from_millis(800), 200);
-        let channels: Vec<Channel> = (1..=8).map(|i| ip(i, Some(true))).chain([ip(9, Some(false))]).collect();
-        let (r, events) = run(http.as_ref(), &channels, None, 20).await;
-        assert!(r.is_ok());
-        assert!(http.max.load(Ordering::SeqCst) <= MOSAIC_PARALLEL);
-        for i in 1..=8 {
-            let n = http.count(&format!("/channels/{i}01/"));
-            assert!((4..=5).contains(&n), "canal {i} : {n} images en 20 s");
-        }
-        // Hors ligne : jamais demandé.
-        assert_eq!(http.count("/channels/901/"), 0);
-        // Départs étalés : jamais deux requêtes au même instant au premier tour.
-        let firsts: Vec<Instant> = http.urls.lock().unwrap().iter().take(8).map(|(t, _)| *t).collect();
-        assert!(firsts.windows(2).all(|w| w[1] > w[0]), "{firsts:?}");
-        assert!(events.iter().all(|e| matches!(e, Event::Frame { .. })));
+    async fn run(http: &dyn CameraHttp, channels: &[Channel], focus: Option<u32>, secs: u64) -> (Result<(), NvrError>, Vec<(Instant, Event)>) {
+        run_with(http, &guards(), channels, focus, secs).await
+    }
+
+    /// Écarts entre deux départs de requête consécutifs.
+    fn gaps(times: &[Instant]) -> Vec<Duration> {
+        times.windows(2).map(|w| w[1] - w[0]).collect()
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_slow_recorder_never_gets_more_than_two_requests_at_once() {
-        let http = Slow::new(Duration::from_secs(3), 200);
+    async fn mosaic_asks_one_image_at_a_time_sixteen_channels_in_twenty_seconds() {
+        let http = Recorder::images(Duration::from_millis(300));
+        let channels: Vec<Channel> = (1..=16).map(|i| ip(i, Some(true))).chain([ip(17, Some(false))]).collect();
+        let (r, events) = run(http.as_ref(), &channels, None, 59).await;
+        assert!(r.is_ok());
+        assert_eq!(http.max.load(Ordering::SeqCst), 1);
+        let all: Vec<Instant> = http.all().iter().map(|(t, _)| *t).collect();
+        assert!(gaps(&all).iter().all(|g| *g >= MOSAIC_GAP), "{:?}", gaps(&all));
+        // Une minute : trois tours complets, pas plus.
+        assert_eq!(all.len(), 48);
+        for i in 1..=16 {
+            let t = http.times(&format!("/channels/{i}01/"));
+            assert_eq!(t.len(), 3, "canal {i}");
+            assert!(gaps(&t).iter().all(|g| *g >= Duration::from_secs(20)), "canal {i} : {:?}", gaps(&t));
+        }
+        assert_eq!(http.count("/channels/1701/"), 0);
+        assert!(events.iter().all(|(_, e)| matches!(e, Event::Frame { .. })));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn few_channels_never_get_more_than_one_image_per_second() {
+        let http = Recorder::images(Duration::from_millis(50));
+        let (_, _) = run(http.as_ref(), &[ip(1, Some(true)), ip(2, None)], None, 30).await;
+        let all: Vec<Instant> = http.all().iter().map(|(t, _)| *t).collect();
+        assert!(gaps(&all).iter().all(|g| *g >= Duration::from_secs(1)), "{:?}", gaps(&all));
+        assert!(all.len() <= 30, "{}", all.len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_recorder_still_gets_one_request_at_a_time() {
+        let http = Recorder::images(Duration::from_secs(3));
         let channels: Vec<Channel> = (1..=16).map(|i| ip(i, Some(true))).collect();
         let (_, events) = run(http.as_ref(), &channels, None, 30).await;
-        assert_eq!(http.max.load(Ordering::SeqCst), MOSAIC_PARALLEL);
+        assert_eq!(http.max.load(Ordering::SeqCst), 1);
         assert!(!events.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn focus_refreshes_one_channel_twice_a_second() {
-        let http = Slow::new(Duration::from_millis(100), 200);
+    async fn focus_refreshes_one_channel_once_a_second_and_nothing_else() {
+        let http = Recorder::images(Duration::from_millis(100));
         let channels: Vec<Channel> = (1..=4).map(|i| ip(i, Some(true))).collect();
         let (_, events) = run(http.as_ref(), &channels, Some(3), 10).await;
         assert_eq!(http.max.load(Ordering::SeqCst), 1);
         let n = http.count("/channels/301/");
-        assert!((19..=21).contains(&n), "{n} images en 10 s");
-        assert_eq!(http.urls.lock().unwrap().len(), n);
-        assert!(events.iter().all(|e| matches!(e, Event::Frame { channel: 3, .. })));
+        assert!((9..=11).contains(&n), "{n} images en 10 s");
+        assert_eq!(http.all().len(), n);
+        assert!(events.iter().all(|(_, e)| matches!(e, Event::Frame { channel: 3, .. })));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_failing_channel_waits_and_does_not_block_the_others() {
-        let http = FakeHttp::new()
-            .on(Method::Get, "/ISAPI/ContentMgmt/StreamingProxy/channels/201/", 500, "")
-            .on(Method::Get, "/ISAPI/Streaming/channels/201/", 500, "")
-            .on(Method::Get, "/ISAPI/ContentMgmt/StreamingProxy/channels/101/", 200, jpeg());
-        let (r, events) = run(&http, &[ip(1, Some(true)), ip(2, None)], None, 20).await;
+    async fn a_channel_without_image_is_retried_once_a_minute_one_url_per_try() {
+        let http = Recorder::new(Duration::from_millis(100), |u, _| {
+            if u.contains("/channels/2") { Ok((404, vec![])) } else { Ok((200, jpeg())) }
+        });
+        let (r, events) = run(http.as_ref(), &[ip(1, Some(true)), ip(2, Some(true))], None, 250).await;
         assert!(r.is_ok());
-        let frames = events.iter().filter(|e| matches!(e, Event::Frame { channel: 1, .. })).count();
-        let failures = events.iter().filter(|e| matches!(e, Event::Failed { channel: 2, error: NvrError::NoPicture })).count();
-        assert!((4..=5).contains(&frames), "{frames}");
-        // Essayé à 2,5 s puis 15 s plus tard : deux échecs en 20 s.
-        assert_eq!(failures, 2);
-        only_gets(&http);
+        let tries: Vec<(Instant, String)> = http.all().into_iter().filter(|(_, u)| u.contains("/channels/2")).collect();
+        let paths: Vec<&str> = tries.iter().map(|(_, u)| u.trim_start_matches(BASE)).collect();
+        // Une URL par essai, chacune à son tour : flux principal, puis secondaire.
+        assert_eq!(
+            paths,
+            vec![
+                "/ISAPI/ContentMgmt/StreamingProxy/channels/201/picture",
+                "/ISAPI/Streaming/channels/201/picture",
+                "/ISAPI/ContentMgmt/StreamingProxy/channels/202/picture",
+                "/ISAPI/Streaming/channels/202/picture",
+                "/ISAPI/ContentMgmt/StreamingProxy/channels/201/picture",
+            ]
+        );
+        let t: Vec<Instant> = tries.iter().map(|(t, _)| *t).collect();
+        assert!(gaps(&t).iter().all(|g| *g >= NO_PICTURE_RETRY), "{:?}", gaps(&t));
+        let failed = events.iter().filter(|(_, e)| matches!(e, Event::Failed { channel: 2, error: NvrError::NoPicture })).count();
+        assert_eq!(failed, 5);
+        // L'autre canal suit son rythme.
+        assert!(http.count("/channels/101/") >= 12);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sub_stream_is_used_and_kept_when_the_main_one_has_no_image() {
+        let http = Recorder::new(Duration::from_millis(100), |u, _| {
+            if u.ends_with("/ISAPI/Streaming/channels/102/picture") { Ok((200, jpeg())) } else { Ok((500, vec![])) }
+        });
+        let (_, events) = run(http.as_ref(), &[ip(1, Some(true))], None, 300).await;
+        let paths: Vec<String> = http.all().into_iter().map(|(_, u)| u.trim_start_matches(BASE).to_string()).collect();
+        assert_eq!(paths[..3], ["/ISAPI/ContentMgmt/StreamingProxy/channels/101/picture", "/ISAPI/Streaming/channels/101/picture", "/ISAPI/ContentMgmt/StreamingProxy/channels/102/picture"]);
+        // Trouvé au quatrième essai, puis seule cette URL, au rythme normal.
+        assert!(paths[3..].iter().all(|p| p == "/ISAPI/Streaming/channels/102/picture"), "{paths:?}");
+        assert!(paths.len() > 10, "{}", paths.len());
+        assert!(events.iter().any(|(_, e)| matches!(e, Event::Frame { channel: 1, .. })));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_working_source_is_tried_first_by_the_next_channels() {
+        // Proxy refusé partout : dès qu'un canal trouve Streaming, les suivants y vont d'emblée.
+        let http = Recorder::new(Duration::from_millis(100), |u, _| {
+            if u.contains("StreamingProxy") { Ok((403, vec![])) } else { Ok((200, jpeg())) }
+        });
+        let channels: Vec<Channel> = (1..=4).map(|i| ip(i, Some(true))).collect();
+        let (_, _) = run(http.as_ref(), &channels, None, 6).await;
+        assert_eq!(http.count("StreamingProxy"), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_breaker_silences_the_recorder_then_tries_once_and_doubles() {
+        // En panne de 0 à 100 s : connexion refusée.
+        let http = Recorder::new(Duration::from_millis(100), |_, _| Err(|| NetError::Unreachable("x".into())));
+        let channels: Vec<Channel> = (1..=16).map(|i| ip(i, Some(true))).collect();
+        let (r, events) = run(http.as_ref(), &channels, None, 200).await;
+        assert!(r.is_ok());
+        let t0 = http.all()[0].0;
+        let at: Vec<u64> = http.all().iter().map(|(t, _)| (*t - t0).as_secs()).collect();
+        // 2 échecs, 30 s de silence, 1 essai, 60 s, 1 essai, 120 s (> fin du test).
+        assert_eq!(at.len(), 4, "{at:?}");
+        assert_eq!(at[0..2], [0, 1]);
+        assert!((31..=32).contains(&at[2]), "{at:?}");
+        assert!((91..=92).contains(&at[3]), "{at:?}");
+        // Pas un « injoignable » par vignette : un état unique de l'enregistreur.
+        assert!(events.iter().all(|(_, e)| matches!(e, Event::Paused { .. })), "{events:?}");
+        let pauses: Vec<u64> = events.iter().filter_map(|(_, e)| match e {
+            Event::Paused { retry_in } => Some(retry_in.as_secs()),
+            _ => None,
+        }).collect();
+        assert_eq!(pauses, vec![30, 60, 120]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_success_after_a_pause_resumes_the_normal_pace() {
+        let start = Instant::now();
+        let http = Recorder::new(Duration::from_millis(100), move |_, t| {
+            if t - start < Duration::from_secs(20) { Err(|| NetError::Timeout) } else { Ok((200, jpeg())) }
+        });
+        let g = guards();
+        let channels: Vec<Channel> = (1..=4).map(|i| ip(i, Some(true))).collect();
+        let (_, events) = run_with(http.as_ref(), &g, &channels, None, 60).await;
+        assert!(events.iter().any(|(_, e)| matches!(e, Event::Paused { .. })));
+        assert!(events.iter().filter(|(_, e)| matches!(e, Event::Frame { .. })).count() >= 15);
+        assert_eq!(g.breaker.paused_for(), None);
+        // À la reprise, tous les canaux sont en retard : pas de rafale pour autant.
+        let all: Vec<Instant> = http.all().iter().map(|(t, _)| *t).collect();
+        assert!(gaps(&all).iter().all(|g| *g >= MOSAIC_GAP), "{:?}", gaps(&all));
+        // Une seule pause de 30 s : le succès a remis le compte à zéro.
+        assert_eq!(events.iter().filter(|(_, e)| matches!(e, Event::Paused { .. })).count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_pause_outlives_the_watch_that_tripped_it() {
+        let g = guards();
+        let down = Recorder::new(Duration::from_millis(100), |_, _| Err(|| NetError::Timeout));
+        let channels = [ip(1, Some(true)), ip(2, Some(true))];
+        let _ = run_with(down.as_ref(), &g, &channels, None, 5).await;
+        assert_eq!(down.all().len(), 2);
+        // Un nouveau suivi (agrandi, actualisation) ne contourne pas la pause.
+        let up = Recorder::images(Duration::from_millis(100));
+        let _ = run_with(up.as_ref(), &g, &channels, Some(1), 10).await;
+        assert!(up.all().is_empty());
+        assert!(matches!(list(up.as_ref(), BASE, &creds(), &g).await, Err(NvrError::Paused(_))));
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_refusal_stops_the_whole_mosaic_after_two_attempts_at_most() {
-        let http = Slow::new(Duration::from_millis(300), 401);
+        let http = Recorder::new(Duration::from_millis(300), |_, _| Ok((401, vec![])));
         let channels: Vec<Channel> = (1..=16).map(|i| ip(i, Some(true))).collect();
-        let (r, _) = run(http.as_ref(), &channels, None, 60).await;
+        let g = guards();
+        let (r, _) = run_with(http.as_ref(), &g, &channels, None, 60).await;
         assert!(matches!(r, Err(NvrError::Auth)));
-        assert!(http.urls.lock().unwrap().len() <= MAX_AUTH_FAILURES as usize);
+        let (r, _) = run_with(http.as_ref(), &g, &channels, None, 60).await;
+        assert!(matches!(r, Err(NvrError::Auth)));
+        let (r, _) = run_with(http.as_ref(), &g, &channels, None, 60).await;
+        assert!(matches!(r, Err(NvrError::Locked)));
+        assert_eq!(http.all().len(), MAX_AUTH_FAILURES as usize);
     }
 
     #[tokio::test(start_paused = true)]

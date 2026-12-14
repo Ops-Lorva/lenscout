@@ -90,9 +90,10 @@ export const openRecorder = (target: { id: string } | { direct: Direct }) =>
 export type NvrMessage =
   | { kind: 'frame'; channel: number; jpeg: ArrayBuffer }
   | { kind: 'failed'; channel: number; error: string }
+  | { kind: 'paused'; seconds: number }
   | { kind: 'invalid' };
 
-/** Image : 4 octets de n° de canal (gros-boutiste) puis le JPEG ; échec : JSON. */
+/** Image : 4 octets de n° de canal (gros-boutiste) puis le JPEG ; échec et pause : JSON. */
 export function decodeMessage(m: unknown): NvrMessage {
   if (m instanceof ArrayBuffer) {
     if (m.byteLength < 5) return { kind: 'invalid' };
@@ -102,23 +103,29 @@ export function decodeMessage(m: unknown): NvrMessage {
     const f = m as { channel: number; error?: unknown };
     return { kind: 'failed', channel: f.channel, error: typeof f.error === 'string' ? f.error : 'unknown' };
   }
+  if (m && typeof m === 'object' && typeof (m as { paused?: unknown }).paused === 'number') {
+    return { kind: 'paused', seconds: (m as { paused: number }).paused };
+  }
   return { kind: 'invalid' };
 }
 
 /**
  * Rafraîchit la mosaïque (`focus` `null`) ou un canal agrandi ; la promesse
- * se résout à l'arrêt ou au remplacement, échoue sur un refus.
+ * se résout à l'arrêt ou au remplacement, échoue sur un refus. `onPause` :
+ * l'enregistreur ne répond plus, Rust n'envoie plus rien pendant `seconds`.
  */
 export function watchRecorder(
   focus: number | null,
   onFrame: (channel: number, jpeg: ArrayBuffer) => void,
   onFailure: (channel: number, code: string) => void,
+  onPause: (seconds: number) => void = () => {},
 ): Promise<void> {
   const ch = new IpcChannel<unknown>();
   ch.onmessage = (m) => {
     const d = decodeMessage(m);
     if (d.kind === 'frame') onFrame(d.channel, d.jpeg);
     else if (d.kind === 'failed') onFailure(d.channel, d.error);
+    else if (d.kind === 'paused') onPause(d.seconds);
   };
   return invoke<void>('cmd_nvr_watch', { focus, onFrame: ch });
 }
@@ -130,6 +137,17 @@ export const closeRecorder = () => invoke<void>('cmd_nvr_close');
 /** Refus : relancer brûlerait un essai (Hikvision verrouille le compte). */
 const FINAL = ['auth_failed', 'auth_locked', 'auth_insecure', 'not_found', 'forbidden'];
 export const relaunchAfter = (e: unknown): boolean => !(typeof e === 'string' && FINAL.includes(e));
+
+/**
+ * Pastille et mention d'une vignette. « Hors ligne » seulement quand
+ * l'enregistreur le dit (`online === false`) ; un état qu'il ne donne pas
+ * reste neutre ; une image ratée ne change pas la pastille, elle ajoute sa
+ * mention (l'enregistreur peut voir la caméra sans savoir en tirer une image).
+ */
+export function tileState(c: NvrChannel, failure: string | undefined): { dot: 'on' | 'off' | 'unknown'; note: string | null } {
+  if (c.online === false) return { dot: 'off', note: 'nvr.offline' };
+  return { dot: c.online ? 'on' : 'unknown', note: failure ? `nvr.error.${failure}` : null };
+}
 
 export const channelLabel = (c: NvrChannel): { key: string; values: Record<string, string | number> } =>
   c.name ? { key: 'nvr.channelNamed', values: { n: c.id, name: c.name } } : { key: 'nvr.channel', values: { n: c.id } };

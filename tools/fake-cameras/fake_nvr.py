@@ -14,6 +14,10 @@ identifiant `admin`, mot de passe `--password` (défaut ci-dessous).
 
 Chaque requête est journalisée (jamais un secret), avec le nombre de
 requêtes simultanées : de quoi vérifier que LenScout ménage l'appareil.
+Toutes les `--stats` secondes, une ligne `STATS` donne les requêtes et les
+connexions TCP de la période (et leur cumul). `--outage-at`/`--outage-for`
+simulent une panne : passé ce délai après le lancement, plus aucune réponse
+(connexions acceptées, laissées muettes) pendant la durée donnée.
 """
 
 import argparse
@@ -61,7 +65,8 @@ HUES = [(52, 101, 164), (78, 154, 6), (196, 160, 0), (206, 92, 0), (117, 80, 123
         (32, 74, 135), (143, 89, 2), (92, 53, 102), (164, 0, 0), (46, 52, 54), (85, 87, 83)]
 
 _LOCK = threading.Lock()
-_STATE = {"now": 0, "peak": 0}
+_STATE = {"now": 0, "peak": 0, "requests": 0, "connections": 0, "total_requests": 0, "total_connections": 0}
+_STARTED = time.time()
 
 
 def font(size):
@@ -110,8 +115,23 @@ class Nvr:
         self.lock_after = args.lock_after
         self.delay = args.delay
         self.no_proxy_picture = args.no_proxy_picture
+        self.no_image = {int(x) for x in args.no_image.split(",") if x.strip()}
+        self.sub_only = {int(x) for x in args.sub_only.split(",") if x.strip()}
+        self.nonce_ttl = args.nonce_ttl
+        self.outage_at = args.outage_at
+        self.outage_for = args.outage_for
+        # Nonces émis et leur date : au-delà de `nonce_ttl`, 401 `stale=true`.
+        self.nonces = {}
         self.failures = 0
         self.locked_until = 0.0
+
+    def in_outage(self):
+        if self.outage_at is None:
+            return 0.0
+        start = _STARTED + self.outage_at
+        end = start + self.outage_for
+        now = time.time()
+        return end - now if start <= now < end else 0.0
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -120,6 +140,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+    def setup(self):
+        # Une connexion TCP acceptée = un appel de `setup` (keep-alive compris).
+        with _LOCK:
+            _STATE["connections"] += 1
+            _STATE["total_connections"] += 1
+        super().setup()
 
     def _send(self, status, body, ctype=XML, extra=()):
         data = body if isinstance(body, bytes) else body.encode("utf-8")
@@ -137,9 +164,11 @@ class Handler(BaseHTTPRequestHandler):
         ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         print(f"{ts}  {self.command:<4} {outcome:<16} en cours={now} pic={peak}  {self.path}", flush=True)
 
-    def _challenge(self):
+    def _challenge(self, stale=False):
         nonce = _md5(f"{time.time()}:{id(self)}")
-        self._send(401, "", extra=[("WWW-Authenticate", f'Digest realm="{self.nvr.realm}", nonce="{nonce}", qop="auth"')])
+        self.nvr.nonces[nonce] = time.time()
+        extra = ', stale=true' if stale else ''
+        self._send(401, "", extra=[("WWW-Authenticate", f'Digest realm="{self.nvr.realm}", nonce="{nonce}", qop="auth"{extra}')])
 
     def _authed(self):
         """None si authentifié ; sinon le 401 est déjà parti (verrou compris)."""
@@ -152,6 +181,11 @@ class Handler(BaseHTTPRequestHandler):
             self._challenge()
             return "401 VERROUILLÉ"
         if fields and fields.get("username") == nvr.login and digest_response_ok(fields, self.command, nvr.password):
+            issued = nvr.nonces.get(fields.get("nonce"))
+            if nvr.nonce_ttl and (issued is None or now - issued > nvr.nonce_ttl):
+                # Bonne réponse sur un nonce périmé : pas un échec, un nouveau défi.
+                self._challenge(stale=True)
+                return "401 nonce périmé"
             nvr.failures = 0
             return None
         if fields:
@@ -162,7 +196,15 @@ class Handler(BaseHTTPRequestHandler):
         return f"401 échecs={nvr.failures}"
 
     def do_GET(self):
+        silent = self.nvr.in_outage()
+        if silent:
+            # Panne : la requête reste sans réponse, la connexion se ferme à la fin.
+            time.sleep(silent)
+            self.close_connection = True
+            return
         with _LOCK:
+            _STATE["requests"] += 1
+            _STATE["total_requests"] += 1
             _STATE["now"] += 1
             _STATE["peak"] = max(_STATE["peak"], _STATE["now"])
         try:
@@ -211,9 +253,13 @@ class Handler(BaseHTTPRequestHandler):
                 return "403 image proxy"
             stream = int(m.group(2))
             ch, kind = divmod(stream, 100)
-            if not 1 <= ch <= nvr.channels or kind not in (1, 2) or ch in nvr.offline:
+            if not 1 <= ch <= nvr.channels or kind not in (1, 2) or ch in nvr.offline or ch in nvr.no_image:
                 self._send(404, "")
                 return "404 image"
+            if ch in nvr.sub_only and kind == 1:
+                # Caméra trop récente pour l'enregistreur : pas d'image du flux principal.
+                self._send(500, "")
+                return "500 image principale"
             time.sleep(nvr.delay)
             self._send(200, picture(ch, NAMES[(ch - 1) % len(NAMES)]), "image/jpeg")
             return f"200 image ch{ch}"
@@ -223,6 +269,18 @@ class Handler(BaseHTTPRequestHandler):
             return "403"
         self._send(404, "")
         return "404"
+
+
+def stats(every):
+    """Ligne `STATS` périodique : requêtes et connexions de la période."""
+    while True:
+        time.sleep(every)
+        with _LOCK:
+            r, c = _STATE["requests"], _STATE["connections"]
+            tr, tc = _STATE["total_requests"], _STATE["total_connections"]
+            _STATE["requests"] = _STATE["connections"] = 0
+        ts = datetime.now().strftime("%H:%M:%S")
+        print(f"{ts}  STATS t={time.time() - _STARTED:.0f}s  requêtes={r} connexions={c} (sur {every:g} s)  cumul requêtes={tr} connexions={tc}", flush=True)
 
 
 def main():
@@ -236,8 +294,15 @@ def main():
     p.add_argument("--lock-after", type=int, default=5, help="échecs Digest avant verrouillage (0 : jamais)")
     p.add_argument("--delay", type=float, default=0.15, help="temps de réponse d'une image (s)")
     p.add_argument("--no-proxy-picture", action="store_true", help="403 sur StreamingProxy : force le repli")
+    p.add_argument("--no-image", default="", help="canaux en ligne sans image (404), ex. 14,15,16")
+    p.add_argument("--sub-only", default="", help="canaux sans image du flux principal (500), secondaire seulement, ex. 15")
+    p.add_argument("--nonce-ttl", type=float, default=0, help="durée de vie d'un nonce Digest (s, 0 : illimitée)")
+    p.add_argument("--stats", type=float, default=10, help="période des lignes STATS (s)")
+    p.add_argument("--outage-at", type=float, default=None, help="panne : début, en s après le lancement")
+    p.add_argument("--outage-for", type=float, default=40, help="panne : durée (s)")
     args = p.parse_args()
     Handler.nvr = Nvr(args)
+    threading.Thread(target=stats, args=(args.stats,), daemon=True).start()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"Faux NVR sur http://{args.host}:{args.port} — {args.channels} canaux, hors ligne : {args.offline or 'aucun'}", flush=True)
     try:

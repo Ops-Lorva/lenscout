@@ -3,7 +3,7 @@
   import { _ } from 'svelte-i18n';
   import { errorKey } from '#lib/api/errors.ts';
   import {
-    addRecorder, channelLabel, closeRecorder, gridColumns, openRecorder, recorderChoices, relaunchAfter, stopWatch, TileImages,
+    addRecorder, channelLabel, closeRecorder, gridColumns, openRecorder, recorderChoices, relaunchAfter, stopWatch, tileState, TileImages,
     watchRecorder, type Direct, type Listing, type NvrChannel,
   } from '#lib/api/nvr.ts';
   import { accountList, ensureAccounts, refreshAccounts } from '#lib/stores/accounts.ts';
@@ -41,6 +41,16 @@
   let focus = $state<number | null>(null);
   let images = $state<Record<number, string>>({});
   let failures = $state<Record<number, string>>({});
+  // Disjoncteur ouvert côté Rust (l'enregistreur ne répondait plus) : rien ne
+  // part avant cette heure ; les vignettes gardent leur dernière image.
+  let pausedUntil = $state<number | null>(null);
+  let now = $state(Date.now());
+  const pauseLeft = $derived(pausedUntil === null ? 0 : Math.max(0, Math.ceil((pausedUntil - now) / 1000)));
+  $effect(() => {
+    if (pausedUntil === null) return;
+    const t = setInterval(() => (now = Date.now()), 1000);
+    return () => clearInterval(t);
+  });
 
   const tiles = new TileImages((ch, url) => {
     if (url) images[ch] = url;
@@ -66,11 +76,19 @@
       f,
       (ch, jpeg) => {
         if (mine !== generation) return;
+        pausedUntil = null;
         tiles.push(ch, jpeg);
         if (failures[ch]) delete failures[ch];
       },
       (ch, code) => {
-        if (mine === generation) failures[ch] = code;
+        if (mine !== generation) return;
+        pausedUntil = null;
+        failures[ch] = code;
+      },
+      (seconds) => {
+        if (mine !== generation) return;
+        now = Date.now();
+        pausedUntil = now + seconds * 1000;
       },
     ).catch((e) => {
       if (mine !== generation) return;
@@ -99,6 +117,7 @@
     focus = null;
     listing = null;
     failures = {};
+    pausedUntil = null;
     tiles.clear();
     try {
       listing = await openRecorder(target);
@@ -215,13 +234,15 @@
       <button class="btn def" type="submit" disabled={!canOpen}>{#if opening}<span class="spin"></span>{/if}{$_('nvr.open')}</button>
     </form>
   {:else}
-    <button class="btn" onclick={openChosen} disabled={!canOpen}>{#if opening}<span class="spin"></span>{/if}{listing ? $_('nvr.refresh') : $_('nvr.open')}</button>
+    <!-- « Actualiser » ne contourne pas la pause (Rust la refuse aussi). -->
+    <button class="btn" onclick={openChosen} disabled={!canOpen || pausedUntil !== null}>{#if opening}<span class="spin"></span>{/if}{listing ? $_('nvr.refresh') : $_('nvr.open')}</button>
   {/if}
   {#if listing}
     <span class="info">
       {#if listing.info.model}<b>{listing.info.model}</b>{/if}
       {#if listing.info.firmware}<span class="m">{listing.info.firmware}</span>{/if}
       <span>{$_('nvr.channels', { values: { count: channels.length } })}</span>
+      {#if pausedUntil !== null}<span class="pause">{$_('nvr.paused', { values: { s: pauseLeft } })}</span>{/if}
     </span>
     {#if typed && keepIn === null}
       <button class="btn" onclick={askAccount} disabled={accounts.length === 0}>{$_('nvr.keep')}</button>
@@ -249,13 +270,14 @@
   <div class="none">{$_('nvr.noChannels')}</div>
 {:else if focused}
   {@const l = channelLabel(focused)}
+  {@const t = tileState(focused, failures[focused.id])}
   <div class="stage">
     <figure class="big">
       <div class="pic">{#if images[focused.id]}<img src={images[focused.id]} alt={$_('nvr.image')} />{/if}</div>
       <figcaption>
-        <span class="dot" class:on={focused.online === true} class:bad={!!failures[focused.id]}></span>
+        <span class="dot {t.dot}"></span>
         {$_(l.key, { values: l.values })}
-        {#if failures[focused.id]}<span class="fail">{$_(`nvr.error.${failures[focused.id]}`)}</span>{/if}
+        {#if t.note}<span class="note" class:off={t.dot === 'off'}>{$_(t.note)}</span>{/if}
       </figcaption>
     </figure>
   </div>
@@ -264,14 +286,14 @@
     <div class="grid" style:--cols={cols} style:--rows={rows}>
       {#each channels as c (c.id)}
         {@const l = channelLabel(c)}
+        {@const t = tileState(c, failures[c.id])}
         <button class="tile" class:off={c.online === false} disabled={c.online === false} onclick={() => zoom(c)}
           title={$_(l.key, { values: l.values })}>
           <span class="pic">{#if images[c.id]}<img src={images[c.id]} alt={$_('nvr.image')} />{/if}</span>
           <span class="cap">
-            <span class="dot" class:on={c.online === true} class:bad={!!failures[c.id]}></span>
+            <span class="dot {t.dot}"></span>
             <span class="name">{$_(l.key, { values: l.values })}</span>
-            {#if c.online === false}<span class="state">{$_('nvr.offline')}</span>
-            {:else if failures[c.id]}<span class="fail">{$_(`nvr.error.${failures[c.id]}`)}</span>{/if}
+            {#if t.note}<span class="note" class:off={t.dot === 'off'}>{$_(t.note)}</span>{/if}
           </span>
         </button>
       {/each}
@@ -312,11 +334,13 @@
     color: var(--text-ink2); font-size: 12px; text-align: left;
   }
   .cap .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .fail { margin-left: auto; white-space: nowrap; color: var(--err); }
-  .state { margin-left: auto; white-space: nowrap; color: var(--text-2); }
+  /* Image impossible : canal en ligne, mention orangée ; hors ligne (dit par l'enregistreur) : grisé, pastille creuse. */
+  .note { margin-left: auto; white-space: nowrap; color: var(--warn); }
+  .note.off { color: var(--text-2); }
+  .info .pause { color: var(--warn); }
   .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--line-2); }
   .dot.on { background: var(--ok); }
-  .dot.bad { background: var(--err); }
+  .dot.off { background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-2); }
   .big { margin: 0; width: min(100cqw, calc((100cqh - 34px) * 11 / 9)); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--win); }
   .big figcaption { --cap: 34px; font-size: 14px; padding: 0 10px; }
 </style>

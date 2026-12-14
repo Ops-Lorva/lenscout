@@ -9,7 +9,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 import {
   addRecorder, channelLabel, decodeMessage, gridColumns, isNvrModel, openRecorder, recorderAddress, recorderChoices, recorderRows,
-  recordersToSend, relaunchAfter, TileImages, watchRecorder,
+  recordersToSend, relaunchAfter, tileState, TileImages, watchRecorder,
 } from './nvr';
 import { errorKey } from './errors';
 
@@ -26,8 +26,25 @@ test('un échec de canal arrive en JSON', () => {
   expect(decodeMessage('x')).toEqual({ kind: 'invalid' });
 });
 
+test('la pause de l’enregistreur arrive en JSON, en secondes', () => {
+  expect(decodeMessage({ paused: 30 })).toEqual({ kind: 'paused', seconds: 30 });
+  expect(decodeMessage({ paused: 'x' })).toEqual({ kind: 'invalid' });
+});
+
+test('hors ligne seulement si l’enregistreur le dit ; une image ratée n’est pas une panne', () => {
+  const ch = (online: boolean | null) => ({ id: 1, kind: 'ip' as const, name: null, online });
+  expect(tileState(ch(false), undefined)).toEqual({ dot: 'off', note: 'nvr.offline' });
+  expect(tileState(ch(true), undefined)).toEqual({ dot: 'on', note: null });
+  // État inconnu : neutre.
+  expect(tileState(ch(null), undefined)).toEqual({ dot: 'unknown', note: null });
+  // Échec d'image : le canal reste en ligne (ou inconnu), avec sa mention, jamais en panne.
+  expect(tileState(ch(true), 'no_picture')).toEqual({ dot: 'on', note: 'nvr.error.no_picture' });
+  expect(tileState(ch(null), 'no_picture')).toEqual({ dot: 'unknown', note: 'nvr.error.no_picture' });
+  expect(tileState(ch(false), 'no_picture')).toEqual({ dot: 'off', note: 'nvr.offline' });
+});
+
 test('les codes NVR ont leur libellé', () => {
-  for (const code of ['bad_address', 'auth_locked', 'not_a_recorder', 'no_picture', 'forbidden', 'auth_failed', 'unreachable']) {
+  for (const code of ['paused', 'bad_address', 'auth_locked', 'not_a_recorder', 'no_picture', 'forbidden', 'auth_failed', 'unreachable']) {
     expect(errorKey(code)).toBe(`error.${code}`);
   }
 });
@@ -110,12 +127,15 @@ test('le suivi répartit images et échecs par canal', async () => {
   });
   const frames: number[] = [];
   const failures: [number, string][] = [];
-  await watchRecorder(2, (ch) => frames.push(ch), (ch, code) => failures.push([ch, code]));
+  const pauses: number[] = [];
+  await watchRecorder(2, (ch) => frames.push(ch), (ch, code) => failures.push([ch, code]), (s) => pauses.push(s));
   expect(invoke).toHaveBeenLastCalledWith('cmd_nvr_watch', expect.objectContaining({ focus: 2 }));
   channel!.onmessage(new Uint8Array([0, 0, 0, 2, 0xff, 0xd8]).buffer);
   channel!.onmessage({ channel: 4, error: 'no_picture' });
+  channel!.onmessage({ paused: 60 });
   expect(frames).toEqual([2]);
   expect(failures).toEqual([[4, 'no_picture']]);
+  expect(pauses).toEqual([60]);
 });
 
 test('une image par canal : la nouvelle URL révoque l’ancienne', () => {

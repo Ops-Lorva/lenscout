@@ -278,8 +278,13 @@ mires de synthèse (Pillow si présent, sinon une image unie).
 python3 fake_nvr.py --port 8090 --channels 16 --offline 5,12
 # --no-proxy-picture : 403 sur StreamingProxy, pour voir le repli
 # --delay 0.15      : temps de réponse d'une image
+# --no-image 14     : canaux en ligne sans image (404 sur les deux flux)
+# --sub-only 15     : canaux sans image du flux principal (500), secondaire seulement
+# --nonce-ttl 30    : nonce Digest périmé au bout de 30 s (401 stale=true)
+# --outage-at 60 --outage-for 40 : panne (plus aucune réponse) de 60 à 100 s
+# --stats 10        : ligne STATS (requêtes et connexions TCP) toutes les 10 s
 ```
 
 Dans LenScout : Comptes > Modifier un compte > NVR > Ajouter, adresse `127.0.0.1:8090`, identifiant
 `admin`, mot de passe `Mosaique-2026` (`--password` pour un autre). Le journal
-affiche chaque requête avec le nombre en cours et le pic : jamais plus de 2.
+affiche chaque requête avec le nombre en cours et le pic : jamais plus de 1.
