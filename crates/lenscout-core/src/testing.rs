@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::transport::{
-    ByteStream, CameraHttp, Credentials, Datagram, HttpRequest, HttpResponse, Method, NetError,
+    ANSWERED_CHALLENGE, ByteStream, CameraHttp, Credentials, Datagram, HttpRequest, HttpResponse, Method, NetError,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +38,9 @@ struct Route {
 pub struct FakeHttp {
     routes: Vec<Route>,
     requests: Mutex<Vec<RecordedRequest>>,
+    /// Imite un client qui a répondu à un défi : toute réponse à une requête
+    /// avec identifiants porte `ANSWERED_CHALLENGE`.
+    challenging: bool,
 }
 
 /// `http://10.0.50.11:8080/a/b?c` → `/a/b?c`.
@@ -82,6 +85,12 @@ impl FakeHttp {
         self
     }
 
+    /// Voir `challenging` : l'appareil exige les identifiants partout.
+    pub fn challenging(mut self) -> Self {
+        self.challenging = true;
+        self
+    }
+
     pub fn requests(&self) -> Vec<RecordedRequest> {
         self.requests.lock().unwrap().clone()
     }
@@ -110,7 +119,14 @@ impl CameraHttp for FakeHttp {
     async fn send(&self, req: HttpRequest, creds: Option<&Credentials>) -> Result<HttpResponse, NetError> {
         self.record(&req, creds);
         match &self.route(&req)?.reply {
-            Reply::Full(status, body) => Ok(HttpResponse { status: *status, headers: vec![], body: body.clone() }),
+            Reply::Full(status, body) => {
+                let headers = if self.challenging && creds.is_some() && *status != 401 {
+                    vec![(ANSWERED_CHALLENGE.into(), "1".into())]
+                } else {
+                    vec![]
+                };
+                Ok(HttpResponse { status: *status, headers, body: body.clone() })
+            }
             Reply::Stream(ct, chunks) => Ok(HttpResponse {
                 status: 200,
                 headers: vec![("Content-Type".into(), ct.clone())],

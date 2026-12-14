@@ -38,9 +38,9 @@
 //! refus. Pas de repli sur les caméras hors Hikvision. ONVIF lit en `POST`
 //! (enveloppes SOAP `Get…`), seule exception aux `GET`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -50,7 +50,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::transport::{CameraHttp, Credentials, HttpRequest, Method, NetError};
+use crate::transport::{CameraHttp, Credentials, HttpRequest, Method, NetError, answered_challenge};
 
 mod dahua;
 mod onvif;
@@ -77,18 +77,49 @@ pub const MAX_AUTH_FAILURES: u32 = 2;
 /// Compte des refus d'authentification d'affilée d'un enregistreur, pour
 /// des identifiants donnés. Au-delà de `MAX_AUTH_FAILURES`, plus rien ne
 /// part : il faut d'autres identifiants (un autre portillon).
+///
+/// Une image refusée (401) juste après que les identifiants ont été
+/// acceptés n'est pas un mauvais mot de passe mais un droit qui manque sur
+/// ce canal : elle n'est pas comptée et son URL n'est plus demandée tant que
+/// l'application tourne (le portillon vit autant qu'elle). Une indulgence
+/// par preuve seulement : un mot de passe changé sur l'appareil ne vaut pas
+/// un 401 à chacun de ses canaux.
 #[derive(Default, Debug)]
-pub struct AuthGate(AtomicU32);
+pub struct AuthGate {
+    failures: AtomicU32,
+    accepted: AtomicBool,
+    denied: Mutex<HashSet<String>>,
+}
 
 impl AuthGate {
     pub fn allowed(&self) -> bool {
-        self.0.load(Ordering::SeqCst) < MAX_AUTH_FAILURES
+        self.failures.load(Ordering::SeqCst) < MAX_AUTH_FAILURES
     }
     fn failed(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.accepted.store(false, Ordering::SeqCst);
+        self.failures.fetch_add(1, Ordering::SeqCst);
     }
+    /// Seulement sur une réponse qui prouve les identifiants.
     fn succeeded(&self) {
-        self.0.store(0, Ordering::SeqCst);
+        self.failures.store(0, Ordering::SeqCst);
+        self.accepted.store(true, Ordering::SeqCst);
+    }
+    fn denied(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.denied.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Un refus sur `url` : un droit qui manque si les identifiants viennent
+    /// d'être acceptés (l'indulgence est consommée), sinon un refus compté.
+    fn refused(&self, url: &str, image: bool) -> NvrError {
+        if image && self.accepted.swap(false, Ordering::SeqCst) {
+            self.denied().insert(url.to_string());
+            return NvrError::NoPicture;
+        }
+        self.failed();
+        NvrError::Auth
+    }
+    #[cfg(test)]
+    fn failures(&self) -> u32 {
+        self.failures.load(Ordering::SeqCst)
     }
 }
 
@@ -330,6 +361,27 @@ async fn get(http: &dyn CameraHttp, url: String, creds: &Credentials, guards: &G
 
 /// `get` pour une requête quelconque (ONVIF : un `POST` qui ne fait que lire).
 async fn send(http: &dyn CameraHttp, req: HttpRequest, creds: &Credentials, guards: &Guards) -> Result<(u16, Vec<u8>), NvrError> {
+    exchange(http, req, creds, guards, false).await.map(|a| (a.status, a.body))
+}
+
+/// Réponse d'un échange ; `challenged` : obtenue en répondant à un défi
+/// d'authentification, elle prouve les identifiants.
+struct Answer {
+    status: u16,
+    body: Vec<u8>,
+    challenged: bool,
+}
+
+/// `get` d'une image : une URL refusée malgré des identifiants acceptés
+/// ne repart plus (voir `AuthGate`).
+async fn image(http: &dyn CameraHttp, url: String, creds: &Credentials, guards: &Guards) -> Result<Answer, NvrError> {
+    if guards.gate.denied().contains(&url) {
+        return Err(NvrError::NoPicture);
+    }
+    exchange(http, HttpRequest { method: Method::Get, url, body: None, content_type: None }, creds, guards, true).await
+}
+
+async fn exchange(http: &dyn CameraHttp, req: HttpRequest, creds: &Credentials, guards: &Guards, image: bool) -> Result<Answer, NvrError> {
     let (gate, breaker) = (&guards.gate, &guards.breaker);
     if let Some(left) = breaker.paused_for() {
         return Err(NvrError::Paused(left));
@@ -337,6 +389,7 @@ async fn send(http: &dyn CameraHttp, req: HttpRequest, creds: &Credentials, guar
     if !gate.allowed() {
         return Err(NvrError::Locked);
     }
+    let target = req.url.clone();
     let resp = match tokio::time::timeout(REQUEST_TIMEOUT, http.send(req, Some(creds))).await {
         Err(_) => {
             breaker.failed();
@@ -348,17 +401,16 @@ async fn send(http: &dyn CameraHttp, req: HttpRequest, creds: &Credentials, guar
         }
         Ok(Err(NetError::Auth)) => {
             breaker.succeeded();
-            gate.failed();
-            return Err(NvrError::Auth);
+            return Err(gate.refused(&target, image));
         }
         Ok(r) => r?,
     };
     breaker.succeeded();
     if resp.status == 401 {
-        gate.failed();
-        return Err(NvrError::Auth);
+        return Err(gate.refused(&target, image));
     }
-    Ok((resp.status, resp.body))
+    let challenged = answered_challenge(&resp);
+    Ok(Answer { status: resp.status, body: resp.body, challenged })
 }
 
 fn url(base: &str, path: &str) -> String {
@@ -494,11 +546,13 @@ fn jpeg_of(status: u16, body: Vec<u8>) -> Result<Bytes, NvrError> {
 
 /// Image fixe d'un canal par UNE requête sur `source`.
 pub async fn picture(http: &dyn CameraHttp, base: &str, creds: &Credentials, guards: &Guards, channel: u32, source: Source) -> Result<Bytes, NvrError> {
-    let (status, body) = get(http, picture_url(base, channel, source), creds, guards).await?;
+    let Answer { status, body, .. } = image(http, picture_url(base, channel, source), creds, guards).await?;
     proven(guards, jpeg_of(status, body))
 }
 
 /// Une image prouve les identifiants : le portillon repart de zéro.
+/// Hikvision, Dahua, Uniview : leurs images exigent l'authentification ;
+/// ONVIF a sa règle (voir `onvif::picture`).
 fn proven(guards: &Guards, r: Result<Bytes, NvrError>) -> Result<Bytes, NvrError> {
     if r.is_ok() {
         guards.gate.succeeded();
@@ -540,11 +594,12 @@ impl Device {
     async fn picture(&self, http: &dyn CameraHttp, base: &str, creds: &Credentials, guards: &Guards, channel: u32, source: Source) -> Result<Bytes, NvrError> {
         let path = match self {
             Device::Hikvision => return picture(http, base, creds, guards, channel, source).await,
-            Device::Onvif(link) => return proven(guards, onvif::picture(link, http, base, creds, guards, channel, source.sub).await),
+            // ONVIF : preuve par le défi seulement (voir `onvif::picture`).
+            Device::Onvif(link) => return onvif::picture(link, http, base, creds, guards, channel, source.sub).await,
             Device::Dahua => dahua::picture_path(channel),
             Device::Uniview => uniview::picture_path(channel, source.sub),
         };
-        let (status, body) = get(http, url(base, &path), creds, guards).await?;
+        let Answer { status, body, .. } = image(http, url(base, &path), creds, guards).await?;
         proven(guards, jpeg_of(status, body))
     }
 
@@ -2003,6 +2058,64 @@ mod tests {
         assert_eq!(all.iter().filter(|(_, u)| u.contains("/onvif/")).count(), 16);
         assert!(all.iter().skip(32).all(|(_, u)| u == "http://192.0.2.40/snap"));
         assert!(all.len() >= 40, "{}", all.len());
+    }
+
+    /// Identité acceptée, image d'un canal refusée (401) : un droit qui
+    /// manque, pas un mauvais mot de passe. Ni compté, ni redemandé.
+    #[tokio::test]
+    async fn an_image_refused_right_after_the_password_was_accepted_is_a_missing_right() {
+        let http = FakeHttp::new()
+            .on(Method::Get, "/ISAPI/System/deviceInfo", 200, DEVICE_INFO)
+            .on(Method::Get, "/ISAPI/ContentMgmt/InputProxy/channels/status", 200, STATUS)
+            .on(Method::Get, "/ISAPI/ContentMgmt/InputProxy/channels", 200, CHANNELS)
+            .on(Method::Get, "/ISAPI/System/Video/inputs/channels", 403, "")
+            .on(Method::Get, "/ISAPI/ContentMgmt/StreamingProxy", 401, "")
+            .on(Method::Get, "/ISAPI/Streaming", 401, "");
+        let g = guards();
+        let refused = |http: &FakeHttp| http.requests().iter().filter(|r| r.url.contains("/picture")).count();
+        for _ in 0..4 {
+            let o = open(&http, BASE, &creds(), &g, None).await.unwrap();
+            let r = o.device.first_picture(&http, BASE, &creds(), &g, &o.listing.channels).await;
+            assert!(matches!(r, Err(NvrError::NoPicture)), "{r:?}");
+        }
+        // Une seule fois sur l'appareil, rien de compté.
+        assert_eq!(refused(&http), 1);
+        assert_eq!(g.gate.failures(), 0);
+        // Une indulgence par preuve : une seconde image refusée sans preuve
+        // entre-temps est un refus compté (le mot de passe a pu changer sur
+        // l'appareil), sinon tous ses canaux recevraient un 401.
+        let main = Source { via: Via::Streaming, sub: false };
+        assert!(matches!(picture(&http, BASE, &creds(), &g, 1, main).await, Err(NvrError::NoPicture)));
+        assert_eq!(g.gate.failures(), 0);
+        let sub = Source { via: Via::Streaming, sub: true };
+        assert!(matches!(picture(&http, BASE, &creds(), &g, 1, sub).await, Err(NvrError::Auth)));
+        assert_eq!(g.gate.failures(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_image_refusal_without_accepted_credentials_still_counts() {
+        let http = FakeHttp::new().on(Method::Get, "/ISAPI/", 401, "");
+        let g = guards();
+        let s = Source { via: Via::Proxy, sub: false };
+        assert!(matches!(picture(&http, BASE, &creds(), &g, 1, s).await, Err(NvrError::Auth)));
+        assert!(matches!(picture(&http, BASE, &creds(), &g, 1, s).await, Err(NvrError::Auth)));
+        assert!(matches!(picture(&http, BASE, &creds(), &g, 1, s).await, Err(NvrError::Locked)));
+        assert_eq!(http.requests().len(), 2);
+    }
+
+    /// En mosaïque : le canal refusé ne coûte qu'une requête par source, les
+    /// autres continuent, aucun refus compté.
+    #[tokio::test(start_paused = true)]
+    async fn a_mosaic_channel_without_the_right_is_asked_once_per_source() {
+        let http = Recorder::new(Duration::from_millis(100), |u, _| if u.contains("/Channels/2/") { Ok((401, vec![])) } else { Ok((200, jpeg())) });
+        let g = guards();
+        g.gate.succeeded();
+        let (r, events) = run_device(http.as_ref(), &Device::Uniview, &g, None, &Mutex::new(HashMap::new()), &[ip(1, Some(true)), ip(2, Some(true))], None, 300).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(http.count("/Channels/2/"), 2, "{:?}", http.all());
+        assert_eq!(g.gate.failures(), 0);
+        assert!(events.iter().any(|(_, e)| matches!(e, Event::Failed { channel: 2, error: NvrError::NoPicture })));
+        assert!(events.iter().filter(|(_, e)| matches!(e, Event::Frame { channel: 1, .. })).count() > 50);
     }
 
     #[tokio::test(start_paused = true)]

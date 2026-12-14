@@ -368,10 +368,10 @@
               <span class="full tested">
                 {#if c.result}
                   {#if c.result.image}<img src={jpegSrc(c.result.image)} alt={$_('nvr.image')} />{/if}
-                  <span>
-                    <b>{brandName(c.result.brand)}</b>{#if c.result.info.model}&nbsp;{c.result.info.model}{/if}
-                    {#if untested(c.result.brand)}<span class="untested">{$_('nvr.untested')}</span>{/if}
-                    <span class="dim">{$_('nvr.channels', { values: { count: c.result.channels } })}</span>
+                  {@const ident = [brandName(c.result.brand), c.result.info.model].filter(Boolean).join(' ')}
+                  <span class="who">
+                    <span class="name" title={ident}>{ident}</span>
+                    {#if untested(c.result.brand)}<span class="dim-t">{$_('nvr.untested')}</span>{/if}
                     {#if c.result.image_error}<span class="bad">{$_(`nvr.error.${c.result.image_error}`)}</span>{/if}
                   </span>
                 {:else}<span class="bad">{$_(c.error)}</span>{/if}
@@ -432,9 +432,11 @@
   /* Résultat de « Tester » : une vignette et l'identité, sur une ligne. */
   .nvr .tested { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--text-ink2); }
   .nvr .tested img { flex: none; width: 88px; aspect-ratio: 11 / 9; object-fit: contain; background: #000; border-radius: 4px; }
-  .nvr .tested .dim, .nvr .tested .untested { color: var(--text-2); margin-left: 6px; }
-  .nvr .tested .untested { font-size: 11px; }
-  .nvr .tested .bad { color: var(--err); margin-left: 6px; }
+  /* Marque + modèle sur une ligne, sans césure au tiret ; la mention dessous. */
+  .nvr .tested .who { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .nvr .tested .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .nvr .tested .dim-t { font-size: 11px; }
+  .nvr .tested .bad { color: var(--err); }
   /* Œil du mot de passe, dans le champ à droite. */
   .pw { position: relative; display: block; }
   .pw input { padding-right: 30px; }

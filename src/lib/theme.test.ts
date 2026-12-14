@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -60,5 +60,18 @@ describe('icône macOS adaptative', () => {
     const fills = [...svg.matchAll(/fill="(#[0-9a-f]{6})"/gi)].map((m) => m[1]);
     expect(fills.length).toBeGreaterThan(0);
     for (const c of fills) expect(amber(c), c).toBe(true);
+  });
+});
+
+describe('voile des dialogues', () => {
+  // `.dim` couvre toute la fenêtre (fond des dialogues) : posé sur un texte,
+  // il rend l'application inutilisable. Le texte atténué, c'est `.dim-t`.
+  it('`.dim` ne sert qu’au fond de Dialog', () => {
+    expect(css).toMatch(/\n\.dim \{ position: fixed; inset: 0;/);
+    const dir = resolve(root, 'src/lib/components');
+    for (const f of readdirSync(dir).filter((n) => n.endsWith('.svelte'))) {
+      const uses = [...read(`src/lib/components/${f}`).matchAll(/class="(?:[^"]*\s)?dim(?:\s[^"]*)?"|class:dim[=\s>}]|\.dim[\s,{]/g)];
+      expect(uses.length, f).toBe(f === 'Dialog.svelte' ? 1 : 0);
+    }
   });
 });

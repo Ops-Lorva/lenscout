@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 
-use super::{Brand, Channel, ChannelKind, Guards, Listing, NvrError, RecorderInfo, get, jpeg_of, send, url};
+use super::{Brand, Channel, ChannelKind, Guards, Listing, NvrError, RecorderInfo, exchange, image, jpeg_of, send, url};
 use crate::transport::{CameraHttp, Credentials, HttpRequest, Method, NetError};
 
 pub(super) const DEVICE_SERVICE: &str = "/onvif/device_service";
@@ -234,6 +234,11 @@ fn not_authorized(xml: &str) -> bool {
 /// Réponse d'une action authentifiée ; `None` : l'appareil répond, mais pas
 /// par un 200 SOAP (action inconnue, faute). Un refus avec le jeton (ou sans
 /// rien réclamer d'autre) compte au portillon et arrête l'appelant.
+///
+/// Beaucoup d'appareils rendent identité et capacités sans authentification :
+/// un 200 ne prouve les identifiants (portillon remis à zéro) que si
+/// l'appareil les a exigés dans cet échange, par un défi Digest ou par une
+/// faute de refus avant le jeton.
 #[allow(clippy::too_many_arguments)]
 async fn call(
     http: &dyn CameraHttp,
@@ -245,11 +250,12 @@ async fn call(
     creds: &Credentials,
     guards: &Guards,
 ) -> Result<Option<String>, NvrError> {
+    let mut demanded = false;
     loop {
         let token = soap.token.load(Ordering::SeqCst);
         let header = token.then(|| security(creds, &utc(now() + soap.offset), &rand::random::<[u8; 16]>()));
-        let (status, resp) = send(http, request(endpoint, ns, action, body, header.as_deref()), creds, guards).await?;
-        let xml = String::from_utf8_lossy(&resp).into_owned();
+        let answer = exchange(http, request(endpoint, ns, action, body, header.as_deref()), creds, guards, false).await?;
+        let xml = String::from_utf8_lossy(&answer.body).into_owned();
         if not_authorized(&xml) {
             if token {
                 guards.gate.failed();
@@ -257,11 +263,11 @@ async fn call(
             }
             // Pas de défi Digest, une faute de refus : l'appareil veut le jeton.
             soap.token.store(true, Ordering::SeqCst);
+            demanded = true;
             continue;
         }
-        let answered = status == 200 && xml.contains("Envelope");
-        if answered {
-            // Une action authentifiée a répondu : identifiants prouvés.
+        let answered = answer.status == 200 && xml.contains("Envelope");
+        if answered && (answer.challenged || demanded) {
             guards.gate.succeeded();
         }
         return Ok(answered.then_some(xml));
@@ -269,8 +275,9 @@ async fn call(
 }
 
 /// Une adresse rendue par l'appareil, ramenée sur l'hôte de l'enregistreur
-/// (`base`), sans identifiants incrustés. `same_port` : garde son port et
-/// son schéma, sinon ceux de `base`.
+/// (`base`), sans identifiants incrustés. `same_port` : garde son port s'il
+/// est annoncé dans le schéma de `base` ; sinon schéma et port de `base`.
+/// Jamais de passage de https à http : le Digest partirait en clair.
 fn on_recorder(addr: &str, base: &str, same_port: bool) -> Option<String> {
     let mut u = reqwest::Url::parse(addr.trim()).ok()?;
     let b = reqwest::Url::parse(base).ok()?;
@@ -280,7 +287,7 @@ fn on_recorder(addr: &str, base: &str, same_port: bool) -> Option<String> {
     u.set_username("").ok()?;
     u.set_password(None).ok()?;
     u.set_host(b.host_str()).ok()?;
-    if !same_port {
+    if !same_port || u.scheme() != b.scheme() {
         u.set_scheme(b.scheme()).ok()?;
         u.set_port(b.port()).ok()?;
     }
@@ -356,14 +363,19 @@ pub(super) async fn list(http: &dyn CameraHttp, base: &str, creds: &Credentials,
 
 /// Image d'un canal par UNE requête : l'URI d'image du profil si on la
 /// connaît, sinon sa demande (`GetSnapshotUri`), et `Pending` : l'image
-/// viendra au tour suivant.
+/// viendra au tour suivant. Une image ne prouve les identifiants que si
+/// l'appareil les a exigés (défi) : bien des URI d'image sont publiques.
 pub(super) async fn picture(link: &Link, http: &dyn CameraHttp, base: &str, creds: &Credentials, guards: &Guards, channel: u32, sub: bool) -> Result<Bytes, NvrError> {
     let streams = link.streams.get(&channel).ok_or(NvrError::NoPicture)?;
     let profile = if sub { streams.sub.as_ref().ok_or(NvrError::NoPicture)? } else { &streams.main };
     let known = link.uris.lock().unwrap_or_else(|e| e.into_inner()).get(profile).cloned();
     if let Some(uri) = known {
-        let (status, body) = get(http, uri, creds, guards).await?;
-        return jpeg_of(status, body);
+        let answer = image(http, uri, creds, guards).await?;
+        let r = jpeg_of(answer.status, answer.body);
+        if r.is_ok() && answer.challenged {
+            guards.gate.succeeded();
+        }
+        return r;
     }
     let body = format!(r#"<GetSnapshotUri xmlns="{MEDIA_NS}"><ProfileToken>{}</ProfileToken></GetSnapshotUri>"#, escape(profile));
     let xml = call(http, &link.soap, &link.media, MEDIA_NS, "GetSnapshotUri", &body, creds, guards).await?.ok_or(NvrError::NoPicture)?;
@@ -480,6 +492,50 @@ mod tests {
         assert_eq!(on_recorder("http://192.0.2.40/snap", BASE, true).as_deref(), Some("http://192.0.2.40/snap"));
         assert_eq!(on_recorder("rtsp://10.9.9.9/x", BASE, true), None);
         assert_eq!(on_recorder("pas une url", BASE, true), None);
+    }
+
+    #[test]
+    fn a_picture_never_leaves_https_and_keeps_its_port_only_on_the_same_scheme() {
+        const TLS: &str = "https://192.0.2.40:8443";
+        // Enregistreur en https, image annoncée en clair : https, port de l'enregistreur.
+        assert_eq!(on_recorder("http://10.9.9.9:8080/snap", TLS, true).as_deref(), Some("https://192.0.2.40:8443/snap"));
+        assert_eq!(on_recorder("http://10.9.9.9/snap", TLS, true).as_deref(), Some("https://192.0.2.40:8443/snap"));
+        // Même schéma : son port.
+        assert_eq!(on_recorder("https://10.9.9.9:444/snap", TLS, true).as_deref(), Some("https://192.0.2.40:444/snap"));
+        assert_eq!(on_recorder("https://10.9.9.9/snap", TLS, true).as_deref(), Some("https://192.0.2.40/snap"));
+        // Enregistreur en clair, image annoncée en https : celui de l'enregistreur.
+        assert_eq!(on_recorder("https://10.9.9.9:444/snap", BASE, true).as_deref(), Some("http://192.0.2.40:8080/snap"));
+        // Hôte : toujours l'enregistreur, même avec une autorité piégée.
+        assert_eq!(on_recorder(r"http://evil.example\@192.0.2.40/snap", TLS, true).as_deref().map(|u| u.starts_with("https://192.0.2.40:8443/")), Some(true));
+    }
+
+    /// Identité et capacités sans authentification, profils réservés : aucun
+    /// 200 n'a prouvé le mot de passe, les refus s'additionnent.
+    #[tokio::test]
+    async fn anonymous_answers_prove_nothing_a_challenge_answered_does() {
+        let g = Guards::default();
+        g.gate.failed();
+        list(&device(), BASE, &creds(), &g).await.unwrap();
+        assert_eq!(g.gate.failures(), 1);
+        list(&device().challenging(), BASE, &creds(), &g).await.unwrap();
+        assert_eq!(g.gate.failures(), 0);
+        // Images : de même.
+        let (_, link) = list(&device(), BASE, &creds(), &g).await.unwrap();
+        g.gate.failed();
+        let _ = picture(&link, &device(), BASE, &creds(), &g, 1, false).await;
+        assert_eq!(&picture(&link, &device(), BASE, &creds(), &g, 1, false).await.unwrap()[..], &[0xFF, 0xD8, 7]);
+        assert_eq!(g.gate.failures(), 1);
+        assert_eq!(&picture(&link, &device().challenging(), BASE, &creds(), &g, 1, false).await.unwrap()[..], &[0xFF, 0xD8, 7]);
+        assert_eq!(g.gate.failures(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_token_accepted_after_a_refusal_proves_the_password() {
+        let http = TokenOnly { inner: device(), seen: Mutex::new(Vec::new()) };
+        let g = Guards::default();
+        g.gate.failed();
+        list(&http, BASE, &creds(), &g).await.unwrap();
+        assert_eq!(g.gate.failures(), 0);
     }
 
     #[test]

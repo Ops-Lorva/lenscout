@@ -10,8 +10,10 @@ use reqwest::{Client, Url};
 
 use crate::debug_log;
 use crate::transport::{
-    ByteStream, CameraHttp, Credentials, HttpRequest, HttpResponse, Method, NetError,
+    ANSWERED_CHALLENGE, ByteStream, CameraHttp, Credentials, HttpRequest, HttpResponse, Method, NetError,
 };
+#[cfg(test)]
+use crate::transport::answered_challenge;
 
 /// Plafond du corps lu par `send()` : un appareil hostile ne doit pas pouvoir
 /// remplir la mémoire.
@@ -377,7 +379,11 @@ impl RecorderHttp {
         let renewal = kept.is_some();
         let first = build(&self.client, req, kept)?.send().await.map_err(map_err)?;
         if first.status().as_u16() != 401 {
-            return read_all(first).await;
+            // Défi gardé envoyé d'emblée ou rien : une page publique
+            // l'accepterait aussi, rien n'est prouvé.
+            let mut resp = read_all(first).await?;
+            resp.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(ANSWERED_CHALLENGE));
+            return Ok(resp);
         }
         let owned = challenges(&first);
         // Corps lu en entier : la connexion reste réutilisable.
@@ -392,7 +398,10 @@ impl RecorderHttp {
             let _ = second.bytes().await;
             return Err(NetError::Auth);
         }
-        read_all(second).await
+        let mut resp = read_all(second).await?;
+        resp.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(ANSWERED_CHALLENGE));
+        resp.headers.push((ANSWERED_CHALLENGE.into(), "1".into()));
+        Ok(resp)
     }
 }
 
@@ -899,6 +908,20 @@ mod tests {
         assert_eq!(sent.iter().map(|a| a.nc).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
         let cnonces: std::collections::HashSet<_> = sent.iter().map(|a| a.cnonce.clone().unwrap()).collect();
         assert_eq!(cnonces.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn recorder_marks_only_a_response_to_a_challenge_it_answered() {
+        let server = KeepAliveServer::start(one_nonce_recorder(PASSWORD)).await;
+        let http = recorder();
+        let c = creds("admin", PASSWORD);
+        // Défi puis réponse acceptée : les identifiants sont prouvés.
+        let first = http.send(get(server.url("/x")), Some(&c)).await.unwrap();
+        assert!(answered_challenge(&first));
+        // Défi gardé, envoyé d'emblée : une page sans authentification
+        // l'accepterait aussi, rien de prouvé.
+        let second = http.send(get(server.url("/x")), Some(&c)).await.unwrap();
+        assert!(!answered_challenge(&second));
     }
 
     #[tokio::test]

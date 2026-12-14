@@ -33,6 +33,17 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
+/// En-tête ajouté par le client (jamais reçu de l'appareil : écrasé s'il y
+/// est) à une réponse obtenue en répondant à un défi d'authentification
+/// dans le même échange : l'appareil a exigé les identifiants et les a
+/// acceptés.
+pub const ANSWERED_CHALLENGE: &str = "x-lenscout-answered-challenge";
+
+/// La réponse prouve les identifiants (voir `ANSWERED_CHALLENGE`).
+pub fn answered_challenge(resp: &HttpResponse) -> bool {
+    resp.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(ANSWERED_CHALLENGE))
+}
+
 #[derive(Clone)]
 pub struct Credentials {
     pub login: String,
