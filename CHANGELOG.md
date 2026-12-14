@@ -6,6 +6,20 @@ All notable changes to LenScout are documented here (EN/FR).
 Le format suit [Keep a Changelog](https://keepachangelog.com/), avec une section
 `### English` et `### Français` par version. SemVer.
 
+## [0.2.10] - 2026-12-14
+
+### English
+
+- **New: when a recorder cannot produce a still image for a channel, LenScout takes it straight from the camera.** Some recent cameras recorded on their sub stream make the recorder answer "Device Error". LenScout then reads the camera address from the recorder and fetches the image from the camera with the account credentials; the thumbnail is marked "direct". This only works where your computer can reach the cameras (on site). Hikvision and Axis cameras.
+- The direct path is as careful as the rest: one request at a time per camera, it stops at the first refused password, and an unreachable camera does not slow the others.
+- A channel without image now reads "No image", and its name is no longer squeezed.
+
+### Français
+
+- **Nouveau : quand l'enregistreur ne sait pas fournir d'image fixe pour un canal, LenScout la prend directement sur la caméra.** Certaines caméras récentes enregistrées sur leur flux secondaire font répondre « Device Error » à l'enregistreur. LenScout lit alors l'adresse de la caméra dans l'enregistreur et prend l'image sur la caméra avec les identifiants du compte ; la vignette porte la mention « direct ». Cela ne marche que là où votre poste voit les caméras (sur place). Caméras Hikvision et Axis.
+- Ce chemin direct est aussi prudent que le reste : une demande à la fois par caméra, arrêt au premier mot de passe refusé, et une caméra injoignable ne ralentit pas les autres.
+- Un canal sans image affiche maintenant « Pas d'image », et son nom n'est plus écrasé.
+
 ## [0.2.9] - 2026-12-13
 
 ### English
